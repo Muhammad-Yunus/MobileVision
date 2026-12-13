@@ -109,20 +109,25 @@ class OnnxEngineManager {
                 val inputWidth = (manifest?.inputWidth ?: rawW.toInt().takeIf { it in 32..2048 } ?: 640)
                 val inputHeight = (manifest?.inputHeight ?: rawH.toInt().takeIf { it in 32..2048 } ?: 640)
 
+                val customMeta = runCatching { newSession.metadata?.customMetadata }.getOrNull().orEmpty()
+                val embeddedLabels = parseEmbeddedNames(customMeta["names"])
+                val embeddedTask = customMeta["task"]
+
                 val isFloatInput = primaryInput.dataType == OnnxJavaType.FLOAT.name
                 val precisionLabel = manifest?.precision ?: detectPrecisionFromOutputs(modelFile.name, primaryInput, outputSpecs)
-                val taskMode = resolveTaskMode(manifest?.task, modelFile.name, outputSpecs)
+                val taskMode = resolveTaskMode(manifest?.task ?: embeddedTask, modelFile.name, outputSpecs)
                 val labels = when {
                     manifest != null && manifest.labels.isNotEmpty() -> manifest.labels
                     labelsFromTxt.isNotEmpty() -> labelsFromTxt
+                    embeddedLabels.isNotEmpty() -> embeddedLabels
                     else -> emptyList()
                 }
 
-                val manifestValid = manifest != null
-                val manifestStatusText = if (manifestValid) {
-                    "ONNX Manifest Valid"
-                } else {
-                    "Auto-Inspected (No Manifest)"
+                val manifestValid = manifest != null || embeddedLabels.isNotEmpty()
+                val manifestStatusText = when {
+                    manifest != null -> "ONNX Manifest Valid"
+                    embeddedLabels.isNotEmpty() -> "ONNX Metadata (${embeddedLabels.size} classes)"
+                    else -> "Auto-Inspected (No Manifest)"
                 }
 
                 val layoutTag = if (isNchw) "NCHW" else "NHWC"
@@ -137,7 +142,11 @@ class OnnxEngineManager {
                 val normStd = manifest?.normalizeStd?.takeIf { it.size == 3 }?.toFloatArray()
                     ?: floatArrayOf(255f, 255f, 255f)
 
-                val classCountText = if (labels.isNotEmpty()) "${labels.size} classes" else "${outputSpecs.size} output(s)"
+                val classCountText = when {
+                    labels.isNotEmpty() && labels.size <= 4 -> "${labels.size} classes (${labels.joinToString(", ")})"
+                    labels.isNotEmpty() -> "${labels.size} classes"
+                    else -> "${outputSpecs.first().formattedShape()}"
+                }
                 val metadata = OnnxModelMetadata(
                     id = modelId,
                     fileName = modelFile.name,
@@ -340,5 +349,30 @@ class OnnxEngineManager {
                 VisionTaskMode.CLASSIFICATION
             else -> VisionTaskMode.OBJECT_DETECTION
         }
+    }
+
+    /**
+     * Parses Ultralytics ONNX `names` metadata formatted as `{0: 'pill', 1: 'capsule', 2: 'tablet'}`
+     * or JSON/list strings into an index-ordered label list.
+     */
+    private fun parseEmbeddedNames(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val indexedRegex = Regex("""(\d+)\s*:\s*['"]([^'"]+)['"]""")
+        val matches = indexedRegex.findAll(raw).toList()
+        if (matches.isNotEmpty()) {
+            val map = sortedMapOf<Int, String>()
+            for (m in matches) {
+                val idx = m.groupValues[1].toIntOrNull() ?: continue
+                val label = m.groupValues[2].trim()
+                if (label.isNotEmpty()) map[idx] = label
+            }
+            if (map.isNotEmpty()) {
+                val maxIdx = map.keys.max()
+                return List(maxIdx + 1) { i -> map[i] ?: "class_$i" }
+            }
+        }
+        val quotedRegex = Regex("""['"]([^'"]+)['"]""")
+        val quoted = quotedRegex.findAll(raw).map { it.groupValues[1].trim() }.filter { it.isNotEmpty() }.toList()
+        return quoted
     }
 }

@@ -68,11 +68,39 @@ object TaskOutputDecoders {
                     bb.rewind()
                     FloatArray(bb.remaining()) { (bb.get().toInt() and 0xFF).toFloat() }
                 }
+                OnnxJavaType.FLOAT16 -> {
+                    val sb = tensor.shortBuffer
+                    sb.rewind()
+                    FloatArray(sb.remaining()) { halfBitsToFloat(sb.get().toInt() and 0xFFFF) }
+                }
                 else -> FloatArray(0)
             }
             list.add(RawTensor(entry.key, shape, data))
         }
         return list
+    }
+
+    private fun halfBitsToFloat(hbits: Int): Float {
+        var mant = hbits and 0x03FF
+        var exp = hbits and 0x7C00
+        if (exp == 0x7C00) {
+            exp = 0x3FC00
+        } else if (exp != 0) {
+            exp += 0x1C000
+            if (mant == 0 && exp > 0x1C400) {
+                return java.lang.Float.intBitsToFloat(((hbits and 0x8000) shl 16) or (exp shl 13) or 0x3FF)
+            }
+        } else if (mant != 0) {
+            exp = 0x1C400
+            do {
+                mant = mant shl 1
+                exp -= 0x400
+            } while ((mant and 0x400) == 0)
+            mant = mant and 0x3FF
+        }
+        return java.lang.Float.intBitsToFloat(
+            ((hbits and 0x8000) shl 16) or ((exp or mant) shl 13)
+        )
     }
 
     fun decode(
@@ -86,16 +114,16 @@ object TaskOutputDecoders {
     ): DecodedInferenceOutput {
         if (tensors.isEmpty()) return DecodedInferenceOutput(emptyList())
 
-        val labels = metadata.labels.ifEmpty { COCO_DEFAULT_LABELS }
+        val labels = metadata.labels
         val hint = metadata.decoderHint.lowercase()
 
         // 1. Dedicated classification output [1, C]
         if (activeTask == VisionTaskMode.CLASSIFICATION || hint == "classification" ||
-            (tensors.size == 1 && tensors[0].shape.size == 2 && tensors[0].shape[0] == 1L && tensors[0].shape[1] >= 2L && tensors[0].shape[1] <= 2000L && hint == "auto" && tensors[0].shape[1] != 6L)
+            (tensors.size == 1 && tensors[0].shape.size == 2 && tensors[0].shape[0] == 1L && tensors[0].shape[1] >= 2L && tensors[0].shape[1] <= 2000L && hint == "auto" && tensors[0].shape[1] != 6L && tensors[0].shape[1] != 7L)
         ) {
             val t = tensors[0]
             if (t.shape.size == 2 && t.data.isNotEmpty()) {
-                val top = decodeClassification(t.data, labels)
+                val top = decodeClassification(t.data, labels.ifEmpty { COCO_DEFAULT_LABELS })
                 return DecodedInferenceOutput(emptyList(), topClassification = top)
             }
         }
@@ -120,7 +148,7 @@ object TaskOutputDecoders {
 
         // 3. Multi-tensor face/SSD outputs (e.g., UltraFace [scores, boxes] or SSD [boxes, classes, scores])
         if (tensors.size >= 2) {
-            val multiDecoded = decodeMultiTensor(tensors, labels, transform, confThreshold, iouThreshold)
+            val multiDecoded = decodeMultiTensor(tensors, labels.ifEmpty { COCO_DEFAULT_LABELS }, transform, confThreshold, iouThreshold)
             if (multiDecoded != null) {
                 return DecodedInferenceOutput(multiDecoded)
             }
@@ -129,10 +157,13 @@ object TaskOutputDecoders {
         val primary = tensors.maxByOrNull { it.data.size } ?: return DecodedInferenceOutput(emptyList())
         val shape = primary.shape
 
-        // 4. End-to-end NMS exported YOLO [1, N, 6] or [N, 6]
-        if ((shape.size == 3 && shape[2] == 6L) || (shape.size == 2 && shape[1] == 6L)) {
+        // 4. End-to-end NMS exported YOLO [1, N, 6], [N, 6], [1, N, 7], or [N, 7]
+        if ((shape.size == 3 && (shape[2] == 6L || shape[2] == 7L)) ||
+            (shape.size == 2 && (shape[1] == 6L || shape[1] == 7L))
+        ) {
             val n = if (shape.size == 3) shape[1].toInt() else shape[0].toInt()
-            val dets = decodeNmsExported(primary.data, n, labels, transform, confThreshold)
+            val stride = if (shape.size == 3) shape[2].toInt() else shape[1].toInt()
+            val dets = decodeNmsExported(primary.data, n, stride, labels, transform, confThreshold)
             return DecodedInferenceOutput(dets)
         }
 
@@ -182,32 +213,71 @@ object TaskOutputDecoders {
         return "$label (${(prob * 100).toInt()}%)"
     }
 
+    private fun resolveLabelsForClassCount(provided: List<String>, numClasses: Int): List<String> =
+        when {
+            provided.isNotEmpty() -> provided
+            numClasses == COCO_DEFAULT_LABELS.size -> COCO_DEFAULT_LABELS
+            else -> emptyList()
+        }
+
+    private fun sigmoid(x: Float): Float = (1.0 / (1.0 + exp(-x.toDouble()))).toFloat()
+
     private fun decodeNmsExported(
         data: FloatArray,
         n: Int,
+        stride: Int,
         labels: List<String>,
         transform: LetterboxTransform,
         confThreshold: Float,
     ): List<DetectionResult> {
+        val effectiveLabels = labels.ifEmpty { COCO_DEFAULT_LABELS }
         val results = mutableListOf<DetectionResult>()
-        val isNorm = isNormalizedCoords(data, n, stride = 6, checkCount = min(n, 20))
+        val isSevenCol = stride == 7
+        // Scan all rows up to n for coordinate scale (in case leading rows are empty)
+        var maxCoord = 0f
         for (i in 0 until n) {
-            val base = i * 6
-            if (base + 5 >= data.size) break
-            val score = data[base + 4]
+            val b = i * stride
+            if (b + stride - 1 >= data.size) break
+            val offset = if (isSevenCol) 1 else 0
+            maxCoord = max(maxCoord, data[b + offset])
+            maxCoord = max(maxCoord, data[b + offset + 1])
+            maxCoord = max(maxCoord, data[b + offset + 2])
+            maxCoord = max(maxCoord, data[b + offset + 3])
+        }
+        val isNorm = maxCoord <= 1.5f
+
+        for (i in 0 until n) {
+            val base = i * stride
+            if (base + stride - 1 >= data.size) break
+            val offset = if (isSevenCol) 1 else 0
+            val x1 = data[base + offset]
+            val y1 = data[base + offset + 1]
+            val x2 = data[base + offset + 2]
+            val y2 = data[base + offset + 3]
+            val score: Float
+            val clsIdx: Int
+            if (isSevenCol) {
+                val c5 = data[base + 5]
+                val c6 = data[base + 6]
+                if (c5 <= 1.0f && c6 >= 0f) {
+                    score = c5
+                    clsIdx = c6.toInt().coerceAtLeast(0)
+                } else {
+                    score = c6
+                    clsIdx = c5.toInt().coerceAtLeast(0)
+                }
+            } else {
+                score = data[base + 4]
+                clsIdx = data[base + 5].toInt().coerceAtLeast(0)
+            }
             if (score < confThreshold) continue
-            val classId = data[base + 5].toInt().coerceAtLeast(0)
-            val x1 = data[base]
-            val y1 = data[base + 1]
-            val x2 = data[base + 2]
-            val y2 = data[base + 3]
             val box = mapCornersToNormalizedBox(x1, y1, x2, y2, isNorm, transform)
             if (box.width <= 0.005f || box.height <= 0.005f) continue
             results.add(
                 DetectionResult(
                     box = box,
-                    label = labels.getOrElse(classId) { "obj_$classId" },
-                    classId = classId,
+                    label = effectiveLabels.getOrElse(clsIdx) { "class_$clsIdx" },
+                    classId = clsIdx,
                     confidence = score.coerceIn(0f, 1f),
                 )
             )
@@ -226,21 +296,29 @@ object TaskOutputDecoders {
     ): List<DetectionResult> {
         val numClasses = channels - 4
         if (numClasses <= 0 || data.size < channels * numAnchors) return emptyList()
+        val effectiveLabels = resolveLabelsForClassCount(labels, numClasses)
 
-        // Detect normalized coords vs pixel coords across sample anchors
+        // Detect normalized coords vs pixel coords AND logit vs probability scores across sample anchors
         var maxCoord = 0f
-        val sample = min(numAnchors, 64)
+        var needsSigmoid = false
+        val sample = min(numAnchors, 96)
         for (a in 0 until sample) {
             maxCoord = max(maxCoord, data[a])
             maxCoord = max(maxCoord, data[numAnchors + a])
             maxCoord = max(maxCoord, data[numAnchors * 2 + a])
             maxCoord = max(maxCoord, data[numAnchors * 3 + a])
+            for (c in 0 until numClasses) {
+                val raw = data[(4 + c) * numAnchors + a]
+                if (raw < -0.05f || raw > 1.05f) {
+                    needsSigmoid = true
+                }
+            }
         }
         val isNorm = maxCoord <= 1.5f
 
         val candidates = mutableListOf<DetectionResult>()
         for (a in 0 until numAnchors) {
-            var bestScore = -1f
+            var bestScore = Float.NEGATIVE_INFINITY
             var bestClass = 0
             for (c in 0 until numClasses) {
                 val score = data[(4 + c) * numAnchors + a]
@@ -249,7 +327,8 @@ object TaskOutputDecoders {
                     bestClass = c
                 }
             }
-            if (bestScore < confThreshold) continue
+            val finalScore = if (needsSigmoid) sigmoid(bestScore) else bestScore
+            if (finalScore < confThreshold) continue
 
             val cx = data[a]
             val cy = data[numAnchors + a]
@@ -261,9 +340,9 @@ object TaskOutputDecoders {
             candidates.add(
                 DetectionResult(
                     box = box,
-                    label = labels.getOrElse(bestClass) { "class_$bestClass" },
+                    label = effectiveLabels.getOrElse(bestClass) { "class_$bestClass" },
                     classId = bestClass,
-                    confidence = bestScore.coerceIn(0f, 1f),
+                    confidence = finalScore.coerceIn(0f, 1f),
                 )
             )
         }
@@ -281,20 +360,34 @@ object TaskOutputDecoders {
         iouThreshold: Float,
     ): List<DetectionResult> {
         if (data.size < numAnchors * stride) return emptyList()
-        val hasObjectness = hint == "yolo_v5" || stride == labels.size + 5 || stride == 85
+        val hasObjectness = hint == "yolo_v5" || (labels.isNotEmpty() && stride == labels.size + 5) || stride == 85
         val classOffset = if (hasObjectness) 5 else 4
         val numClasses = stride - classOffset
         if (numClasses <= 0) return emptyList()
+        val effectiveLabels = resolveLabelsForClassCount(labels, numClasses)
 
         val isNorm = isNormalizedCoords(data, numAnchors, stride, min(numAnchors, 64))
+        var needsSigmoid = false
+        for (i in 0 until min(numAnchors, 64)) {
+            val base = i * stride
+            for (c in 0 until numClasses) {
+                val raw = data[base + classOffset + c]
+                if (raw < -0.05f || raw > 1.05f) {
+                    needsSigmoid = true
+                    break
+                }
+            }
+            if (needsSigmoid) break
+        }
         val candidates = mutableListOf<DetectionResult>()
 
         for (i in 0 until numAnchors) {
             val base = i * stride
-            val objConf = if (hasObjectness) data[base + 4] else 1f
+            val rawObj = if (hasObjectness) data[base + 4] else 1f
+            val objConf = if (hasObjectness && needsSigmoid) sigmoid(rawObj) else rawObj
             if (hasObjectness && objConf < confThreshold) continue
 
-            var bestClassScore = -1f
+            var bestClassScore = Float.NEGATIVE_INFINITY
             var bestClass = 0
             for (c in 0 until numClasses) {
                 val s = data[base + classOffset + c]
@@ -303,7 +396,8 @@ object TaskOutputDecoders {
                     bestClass = c
                 }
             }
-            val score = if (hasObjectness) objConf * bestClassScore else bestClassScore
+            val clsProb = if (needsSigmoid) sigmoid(bestClassScore) else bestClassScore
+            val score = if (hasObjectness) objConf * clsProb else clsProb
             if (score < confThreshold) continue
 
             val cx = data[base]
@@ -316,7 +410,7 @@ object TaskOutputDecoders {
             candidates.add(
                 DetectionResult(
                     box = box,
-                    label = labels.getOrElse(bestClass) { "class_$bestClass" },
+                    label = effectiveLabels.getOrElse(bestClass) { "class_$bestClass" },
                     classId = bestClass,
                     confidence = score.coerceIn(0f, 1f),
                 )

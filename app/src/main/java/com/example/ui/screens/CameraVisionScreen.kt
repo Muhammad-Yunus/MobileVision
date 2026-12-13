@@ -347,15 +347,37 @@ fun CameraVisionScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Text(
-                            text = "FPS: ${state.metrics.fps}  |  Inference: ${"%.1f".format(state.metrics.latencyMs)}ms  |  Detections: ${state.metrics.detectionCount}",
-                            style = MonoMetricStyle,
-                            color = VisionTextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "FPS: ${state.metrics.fps} • ${"%.1f".format(state.metrics.latencyMs)}ms",
+                                style = MonoMetricStyle,
+                                color = VisionTextPrimary,
+                                maxLines = 1,
+                            )
+                            Text(
+                                text = "Detections: ${state.metrics.detectionCount}",
+                                style = MonoMetricStyle,
+                                color = if (state.metrics.detectionCount > 0) VisionEmerald else VisionTextSecondary,
+                                maxLines = 1,
+                            )
+                        }
+
+                        val activeLabels = state.activeModel?.labels.orEmpty()
+                        if (activeLabels.isNotEmpty() && activeLabels.size <= 5) {
+                            Text(
+                                text = "Model classes: ${activeLabels.joinToString(", ")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VisionCyan,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -365,7 +387,7 @@ fun CameraVisionScreen(
                                 text = "Conf: ${"%.2f".format(state.settings.confidenceThreshold)}",
                                 style = MonoMetricStyle,
                                 color = VisionCyan,
-                                modifier = Modifier.width(82.dp),
+                                modifier = Modifier.width(84.dp),
                             )
                             Slider(
                                 value = state.settings.confidenceThreshold,
@@ -373,7 +395,6 @@ fun CameraVisionScreen(
                                 valueRange = 0.15f..0.95f,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(30.dp)
                                     .testTag("slider_confidence"),
                                 colors = SliderDefaults.colors(
                                     thumbColor = Color.White,

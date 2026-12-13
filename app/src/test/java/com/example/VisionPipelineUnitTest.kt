@@ -7,6 +7,8 @@ import com.example.model.DetectionResult
 import com.example.model.LineCrossingConfig
 import com.example.model.NormalizedBox
 import com.example.model.NormalizedPoint
+import com.example.model.OnnxModelMetadata
+import com.example.model.VisionTaskMode
 import com.example.model.ZonePolygonConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -112,5 +114,114 @@ class VisionPipelineUnitTest {
         assertTrue(VisionTrackerAndAnalytics.isPointInPolygon(NormalizedPoint(0.5f, 0.5f), poly))
         assertFalse(VisionTrackerAndAnalytics.isPointInPolygon(NormalizedPoint(0.1f, 0.5f), poly))
         assertFalse(VisionTrackerAndAnalytics.isPointInPolygon(NormalizedPoint(0.9f, 0.9f), poly))
+    }
+
+    @Test
+    fun yolo11Transposed_decodesThreeClassPillModelAccurately() {
+        val numAnchors = 100
+        val channels = 7 // 4 bbox + 3 classes (pill, capsule, tablet)
+        val data = FloatArray(channels * numAnchors)
+        // Anchor 42: pixel coords cx=320, cy=320, w=120, h=80, class 1 ('capsule') = 0.89
+        val a = 42
+        data[0 * numAnchors + a] = 320f
+        data[1 * numAnchors + a] = 320f
+        data[2 * numAnchors + a] = 120f
+        data[3 * numAnchors + a] = 80f
+        data[4 * numAnchors + a] = 0.05f
+        data[5 * numAnchors + a] = 0.89f
+        data[6 * numAnchors + a] = 0.03f
+
+        val meta = OnnxModelMetadata(
+            id = "yolo11n",
+            fileName = "yolo11n.onnx",
+            filePath = "/tmp/yolo11n.onnx",
+            precisionLabel = "FP32",
+            taskMode = VisionTaskMode.OBJECT_DETECTION,
+            inputTensorName = "images",
+            inputTensorShapeText = "1x3x640x640 NCHW",
+            inputWidth = 640,
+            inputHeight = 640,
+            isNchw = true,
+            isFloatInput = true,
+            bgrOrder = false,
+            normalizeMean = floatArrayOf(0f, 0f, 0f),
+            normalizeStd = floatArrayOf(255f, 255f, 255f),
+            decoderHint = "auto",
+            acceleratorLabel = "CPU (XNNPACK)",
+            manifestValid = true,
+            manifestStatusText = "ONNX Metadata (3 classes)",
+            labels = listOf("pill", "capsule", "tablet"),
+            fileSizeBytes = 1024L,
+            inputSpecs = emptyList(),
+            outputSpecs = emptyList(),
+            summarySubtext = "Object Detection, 3 classes",
+        )
+        val tf = LetterboxTransform(640, 640, 640, 640, 1f, 0f, 0f)
+        val out = TaskOutputDecoders.decode(
+            tensors = listOf(TaskOutputDecoders.RawTensor("output0", longArrayOf(1L, 7L, numAnchors.toLong()), data)),
+            metadata = meta,
+            activeTask = VisionTaskMode.OBJECT_DETECTION,
+            transform = tf,
+            confThreshold = 0.50f,
+            iouThreshold = 0.45f,
+            enrolledFaces = emptyList(),
+        )
+        assertEquals(1, out.detections.size)
+        assertEquals("capsule", out.detections.first().label)
+        assertEquals(0.89f, out.detections.first().confidence, 0.001f)
+    }
+
+    @Test
+    fun yoloTransposed_autoAppliesSigmoidWhenLogitsDetected() {
+        val numAnchors = 16
+        val channels = 6 // 4 bbox + 2 classes
+        val data = FloatArray(channels * numAnchors) { -6.0f }
+        // Fill coords in pixels and set anchor 5 class 0 logit = +2.5 (~0.924 prob)
+        for (i in 0 until numAnchors) {
+            data[0 * numAnchors + i] = 320f
+            data[1 * numAnchors + i] = 320f
+            data[2 * numAnchors + i] = 100f
+            data[3 * numAnchors + i] = 100f
+        }
+        data[4 * numAnchors + 5] = 2.5f
+
+        val meta = OnnxModelMetadata(
+            id = "custom",
+            fileName = "custom.onnx",
+            filePath = "/tmp/custom.onnx",
+            precisionLabel = "FP32",
+            taskMode = VisionTaskMode.OBJECT_DETECTION,
+            inputTensorName = "images",
+            inputTensorShapeText = "1x3x640x640 NCHW",
+            inputWidth = 640,
+            inputHeight = 640,
+            isNchw = true,
+            isFloatInput = true,
+            bgrOrder = false,
+            normalizeMean = floatArrayOf(0f, 0f, 0f),
+            normalizeStd = floatArrayOf(255f, 255f, 255f),
+            decoderHint = "auto",
+            acceleratorLabel = "CPU (XNNPACK)",
+            manifestValid = false,
+            manifestStatusText = "Auto-Inspected",
+            labels = emptyList(),
+            fileSizeBytes = 1024L,
+            inputSpecs = emptyList(),
+            outputSpecs = emptyList(),
+            summarySubtext = "Object Detection",
+        )
+        val tf = LetterboxTransform(640, 640, 640, 640, 1f, 0f, 0f)
+        val out = TaskOutputDecoders.decode(
+            tensors = listOf(TaskOutputDecoders.RawTensor("output0", longArrayOf(1L, 6L, numAnchors.toLong()), data)),
+            metadata = meta,
+            activeTask = VisionTaskMode.OBJECT_DETECTION,
+            transform = tf,
+            confThreshold = 0.50f,
+            iouThreshold = 0.45f,
+            enrolledFaces = emptyList(),
+        )
+        assertEquals(1, out.detections.size)
+        assertEquals("class_0", out.detections.first().label)
+        assertTrue(out.detections.first().confidence > 0.90f)
     }
 }

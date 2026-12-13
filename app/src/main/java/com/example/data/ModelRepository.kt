@@ -102,6 +102,9 @@ class ModelRepository(private val context: Context) {
 
     fun importOnnxFileFromUri(uri: Uri): Result<RecentModelEntry> = runCatching {
         val originalName = queryDisplayName(uri) ?: "model_${System.currentTimeMillis()}.onnx"
+        if (originalName.contains('.') && !originalName.endsWith(".onnx", ignoreCase = true)) {
+            throw IllegalArgumentException("Unsupported file '$originalName'. Select a .onnx model file.")
+        }
         val safeName = if (originalName.endsWith(".onnx", ignoreCase = true)) {
             originalName
         } else {

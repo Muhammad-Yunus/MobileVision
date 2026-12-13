@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/logo.png" alt="Mobile Vision Logo" width="96" height="96" />
+  <img src="docs/logo.png" alt="Mobile Vision Mascot" width="120" height="120" />
   <h1>Mobile Vision</h1>
   <p><strong>On-device real-time &amp; static computer vision engine for Android — powered by CameraX, Jetpack Compose, and ONNX Runtime Mobile.</strong></p>
 

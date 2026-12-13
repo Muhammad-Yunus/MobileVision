@@ -400,11 +400,30 @@ private fun ActiveModelCard(
                         style = MaterialTheme.typography.bodyMedium,
                         color = VisionTextSecondary,
                     )
+                    val outShape = activeModel.outputSpecs.firstOrNull()?.formattedShape()
                     Text(
-                        text = activeModel.inputTensorShapeText,
+                        text = if (outShape != null) {
+                            "${activeModel.inputTensorShapeText}  →  $outShape"
+                        } else {
+                            activeModel.inputTensorShapeText
+                        },
                         style = MonoMetricStyle,
                         color = VisionTextSecondary,
                     )
+                    if (activeModel.labels.isNotEmpty()) {
+                        val preview = if (activeModel.labels.size <= 5) {
+                            activeModel.labels.joinToString(", ")
+                        } else {
+                            "${activeModel.labels.take(4).joinToString(", ")} (+${activeModel.labels.size - 4} more)"
+                        }
+                        Text(
+                            text = "Classes (${activeModel.labels.size}): $preview",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VisionTextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     Text(
                         text = activeModel.acceleratorLabel,
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),

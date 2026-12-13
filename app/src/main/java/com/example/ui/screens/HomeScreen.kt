@@ -102,10 +102,10 @@ fun HomeScreen(
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
-                    top = statusTop + 14.dp,
-                    bottom = navBottom + 104.dp,
+                    top = statusTop + 12.dp,
+                    bottom = navBottom + 116.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 // 1. Header Brand + Engine Status Pill
                 item {
@@ -275,13 +275,13 @@ private fun MascotHeroGlassCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 16.dp),
+                .padding(horizontal = 14.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(124.dp)
+                    .size(106.dp)
                     .background(
                         brush = Brush.radialGradient(
                             colors = listOf(
@@ -298,7 +298,7 @@ private fun MascotHeroGlassCard(
                     painter = painterResource(id = R.drawable.img_home_mascot),
                     contentDescription = "Mobile Vision Mascot",
                     contentScale = ContentScale.Fit,
-                    modifier = Modifier.size(114.dp),
+                    modifier = Modifier.size(98.dp),
                 )
             }
 
@@ -396,7 +396,7 @@ private fun HomeMenuGlassCard(
 ) {
     IosGlassSurface(
         modifier = modifier
-            .height(132.dp)
+            .height(114.dp)
             .clip(RoundedCornerShape(18.dp))
             .clickable(onClick = onClick)
             .testTag(testTag),
@@ -407,7 +407,7 @@ private fun HomeMenuGlassCard(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(14.dp),
+                .padding(12.dp),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(
