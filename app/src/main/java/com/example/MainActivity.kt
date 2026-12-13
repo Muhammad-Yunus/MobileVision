@@ -100,6 +100,10 @@ fun MobileVisionApp(
         else -> VisionTab.HOME
     }
 
+    LaunchedEffect(selectedTab) {
+        viewModel.setAnalyticsPreviewEnabled(selectedTab == VisionTab.ANALYTICS)
+    }
+
     fun navigateToTab(tab: VisionTab) {
         val destination: Any = when (tab) {
             VisionTab.HOME -> HomeRoute
@@ -126,6 +130,7 @@ fun MobileVisionApp(
             composable<HomeRoute> {
                 HomeScreen(
                     state = state,
+                    overlayState = viewModel.overlayState,
                     onOpenModels = { navigateToTab(VisionTab.MODELS) },
                     onLaunchLiveCamera = {
                         viewModel.switchToLiveCamera()
@@ -166,7 +171,8 @@ fun MobileVisionApp(
             composable<CameraRoute> {
                 CameraVisionScreen(
                     state = state,
-                    onCameraFrame = viewModel::onCameraFrame,
+                    overlayState = viewModel.overlayState,
+                    onCameraImage = viewModel::submitCameraFrame,
                     onCameraError = {},
                     onConfidenceChange = viewModel::updateConfidenceThreshold,
                     onTaskModeChange = viewModel::setTaskMode,
@@ -182,7 +188,8 @@ fun MobileVisionApp(
             composable<AnalyticsRoute> {
                 AnalyticsScreen(
                     state = state,
-                    onCameraFrame = viewModel::onCameraFrame,
+                    overlayState = viewModel.overlayState,
+                    onCameraImage = viewModel::submitCameraFrame,
                     onCameraError = {},
                     onDragZoneVertex = viewModel::updateZoneVertex,
                     onResetAnalytics = viewModel::resetAnalyticsAndGeometry,

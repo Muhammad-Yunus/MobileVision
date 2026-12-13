@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.ImageProxy
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -48,9 +49,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.camera.CameraPreviewViewport
 import com.example.model.InputSourceMode
 import com.example.model.NormalizedPoint
+import com.example.model.VisionOverlayState
 import com.example.model.VisionTaskMode
 import com.example.ui.VisionUiState
 import com.example.ui.components.FloatingVisionHeaderCard
@@ -66,11 +69,13 @@ import com.example.ui.theme.VisionSurfaceElevated
 import com.example.ui.theme.VisionTextMuted
 import com.example.ui.theme.VisionTextPrimary
 import com.example.ui.theme.VisionTextSecondary
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun AnalyticsScreen(
     state: VisionUiState,
-    onCameraFrame: (Bitmap) -> Unit,
+    overlayState: StateFlow<VisionOverlayState>,
+    onCameraImage: (ImageProxy, Boolean) -> Unit,
     onCameraError: (String) -> Unit,
     onDragZoneVertex: (Int, NormalizedPoint) -> Unit,
     onResetAnalytics: () -> Unit,
@@ -106,7 +111,7 @@ fun AnalyticsScreen(
                             useFrontCamera = state.settings.useFrontCamera,
                             targetWidth = state.settings.targetResolutionWidth,
                             targetHeight = state.settings.targetResolutionHeight,
-                            onFrameBitmap = onCameraFrame,
+                            onImageProxy = onCameraImage,
                             onCameraBindError = onCameraError,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -175,28 +180,16 @@ fun AnalyticsScreen(
                 }
             }
 
-            val sourceW = if (state.inputSourceMode == InputSourceMode.STATIC_IMAGE) {
-                state.staticImageWidth.coerceAtLeast(1)
-            } else {
-                state.liveFrameWidth.coerceAtLeast(1)
-            }
-            val sourceH = if (state.inputSourceMode == InputSourceMode.STATIC_IMAGE) {
-                state.staticImageHeight.coerceAtLeast(1)
-            } else {
-                state.liveFrameHeight.coerceAtLeast(1)
-            }
-
             VisionOverlayCanvas(
-                detections = state.detections,
-                sourceWidth = sourceW,
-                sourceHeight = sourceH,
+                overlayStateFlow = overlayState,
+                staticSourceWidth = state.staticImageWidth.coerceAtLeast(1),
+                staticSourceHeight = state.staticImageHeight.coerceAtLeast(1),
                 isFillCenter = state.inputSourceMode == InputSourceMode.LIVE_CAMERA,
                 taskMode = VisionTaskMode.LINE_CROSSING,
                 showTrajectories = state.settings.showTrajectories,
                 showZoneAndLine = true,
                 lineConfig = state.lineConfig,
                 zoneConfig = state.zoneConfig,
-                analytics = state.analytics,
                 onDragZoneVertex = onDragZoneVertex,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -210,12 +203,11 @@ fun AnalyticsScreen(
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                FloatingVisionHeaderCard(
+                LiveAnalyticsHeaderCard(
                     title = "Counting & Zone Analysis",
                     modelFileName = state.activeModel?.fileName,
-                    fps = state.metrics.fps,
-                    latencyMs = null,
                     inputSourceMode = state.inputSourceMode,
+                    overlayState = overlayState,
                 )
 
                 Row(
@@ -223,9 +215,8 @@ fun AnalyticsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.Top,
                 ) {
-                    StaticCountInsetCard(
-                        label = state.analytics.staticCountLabel,
-                        count = state.analytics.staticCountValue,
+                    LiveStaticCountInsetCard(
+                        overlayState = overlayState,
                         previewBitmap = if (state.inputSourceMode == InputSourceMode.STATIC_IMAGE) {
                             state.staticBitmap
                         } else {
@@ -276,46 +267,84 @@ fun AnalyticsScreen(
                 overCamera = true,
                 elevation = 14.dp,
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    AnalyticsMetricColumn(
-                        label = "Line Cross",
-                        value = state.analytics.totalLineCross.toString(),
-                        accent = VisionCyan,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .width(1.dp)
-                            .height(38.dp)
-                            .background(VisionBorderBright),
-                    )
-                    AnalyticsMetricColumn(
-                        label = "Zone Occupancy",
-                        value = state.analytics.zoneOccupancy.toString(),
-                        accent = VisionTextPrimary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .width(1.dp)
-                            .height(38.dp)
-                            .background(VisionBorderBright),
-                    )
-                    AnalyticsMetricColumn(
-                        label = "Total counted",
-                        value = state.analytics.totalCounted.toString(),
-                        accent = VisionEmerald,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+                LiveAnalyticsBottomCounters(overlayState = overlayState)
             }
         }
+    }
+}
+
+@Composable
+private fun LiveAnalyticsHeaderCard(
+    title: String,
+    modelFileName: String?,
+    inputSourceMode: InputSourceMode,
+    overlayState: StateFlow<VisionOverlayState>,
+) {
+    val overlay by overlayState.collectAsStateWithLifecycle()
+    FloatingVisionHeaderCard(
+        title = title,
+        modelFileName = modelFileName,
+        fps = overlay.fps,
+        latencyMs = null,
+        inputSourceMode = inputSourceMode,
+    )
+}
+
+@Composable
+private fun LiveStaticCountInsetCard(
+    overlayState: StateFlow<VisionOverlayState>,
+    previewBitmap: Bitmap?,
+) {
+    val overlay by overlayState.collectAsStateWithLifecycle()
+    StaticCountInsetCard(
+        label = overlay.analytics.staticCountLabel,
+        count = overlay.analytics.staticCountValue,
+        previewBitmap = previewBitmap,
+    )
+}
+
+@Composable
+private fun LiveAnalyticsBottomCounters(
+    overlayState: StateFlow<VisionOverlayState>,
+) {
+    val overlay by overlayState.collectAsStateWithLifecycle()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AnalyticsMetricColumn(
+            label = "Line Cross",
+            value = overlay.analytics.totalLineCross.toString(),
+            accent = VisionCyan,
+            modifier = Modifier.weight(1f),
+        )
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .height(38.dp)
+                .background(VisionBorderBright),
+        )
+        AnalyticsMetricColumn(
+            label = "Zone Occupancy",
+            value = overlay.analytics.zoneOccupancy.toString(),
+            accent = VisionTextPrimary,
+            modifier = Modifier.weight(1f),
+        )
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .height(38.dp)
+                .background(VisionBorderBright),
+        )
+        AnalyticsMetricColumn(
+            label = "Total counted",
+            value = overlay.analytics.totalCounted.toString(),
+            accent = VisionEmerald,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 

@@ -334,6 +334,7 @@ class OnnxEngineManager {
             setMemoryPatternOptimization(true)
             setCPUArenaAllocator(true)
             addConfigEntry("session.set_denormal_as_zero", "1")
+            addConfigEntry("session.dynamic_block_base", "4")
             if (useXnnpackThreadPool) {
                 // Prevent thread-pool contention & thermal spin-lock overhead when XNNPACK owns compute threads
                 addConfigEntry("session.intra_op.allow_spinning", "0")
@@ -353,6 +354,56 @@ class OnnxEngineManager {
         enrolledFaces: List<FaceEnrollment>,
         isLiveStream: Boolean,
     ): InferenceFrameResult {
+        val meta = sessionLock.read { activeMetadata }
+            ?: return InferenceFrameResult(
+                detections = emptyList(),
+                analytics = AnalyticsSnapshot(),
+                latencyMs = 0f,
+                fps = 0,
+                errorMessage = "No ONNX model loaded. Load a .onnx file in Models tab.",
+            )
+
+        val startNs = System.nanoTime()
+        val prepared = TensorPreprocessor.prepare(
+            bitmap = bitmap,
+            targetWidth = meta.inputWidth,
+            targetHeight = meta.inputHeight,
+            isNchw = meta.isNchw,
+            isFloatInput = meta.isFloatInput,
+            isFloat16Input = meta.isFloat16Input,
+            bgrOrder = meta.bgrOrder,
+            mean = meta.normalizeMean,
+            std = meta.normalizeStd,
+        )
+        return runPreparedInference(
+            prepared = prepared,
+            activeTask = activeTask,
+            settings = settings,
+            lineConfig = lineConfig,
+            zoneConfig = zoneConfig,
+            enrolledFaces = enrolledFaces,
+            isLiveStream = isLiveStream,
+            pipelineStartNs = startNs,
+            faceBitmapSupplier = { bitmap },
+        )
+    }
+
+    /**
+     * Executes ONNX Runtime directly against a pre-packed [PreparedTensorData] from Stage 1
+     * without creating or touching any Android [Bitmap] on live frames (unless needed on-demand
+     * for Face Recognition appearance signature crops).
+     */
+    fun runPreparedInference(
+        prepared: PreparedTensorData,
+        activeTask: VisionTaskMode,
+        settings: RuntimeSettings,
+        lineConfig: LineCrossingConfig,
+        zoneConfig: ZonePolygonConfig,
+        enrolledFaces: List<FaceEnrollment>,
+        isLiveStream: Boolean,
+        pipelineStartNs: Long = System.nanoTime(),
+        faceBitmapSupplier: (() -> Bitmap?)? = null,
+    ): InferenceFrameResult {
         return sessionLock.read {
             val session = activeSession
             val meta = activeMetadata
@@ -367,19 +418,6 @@ class OnnxEngineManager {
             }
 
             try {
-                val startNs = System.nanoTime()
-                val prepared = TensorPreprocessor.prepare(
-                    bitmap = bitmap,
-                    targetWidth = meta.inputWidth,
-                    targetHeight = meta.inputHeight,
-                    isNchw = meta.isNchw,
-                    isFloatInput = meta.isFloatInput,
-                    isFloat16Input = meta.isFloat16Input,
-                    bgrOrder = meta.bgrOrder,
-                    mean = meta.normalizeMean,
-                    std = meta.normalizeStd,
-                )
-
                 val inputTensor = when (prepared) {
                     is PreparedTensorData.FloatTensorData ->
                         OnnxTensor.createTensor(env, prepared.buffer, prepared.shape)
@@ -404,21 +442,28 @@ class OnnxEngineManager {
                     }
                 }
 
-                // If in Face Recognition mode and detections don't yet have embeddings, compute crop signatures & match
-                val faceEnriched = if (activeTask == VisionTaskMode.FACE_RECOGNITION) {
-                    decoded.detections.map { det ->
-                        if (det.embedding != null) {
-                            det
-                        } else {
-                            val sig = TensorPreprocessor.extractAppearanceSignature(bitmap, det.box)
-                            val match = TaskOutputDecoders.matchEmbedding(sig, enrolledFaces, minSimilarity = 0.72f)
-                            det.copy(
-                                matchedFaceName = match?.first,
-                                matchedFaceScore = match?.second,
-                                isEnrolledFace = match != null,
-                                embedding = sig,
-                            )
+                // Materialize crop bitmap only if Face Recognition has detections lacking ONNX embeddings
+                val faceEnriched = if (activeTask == VisionTaskMode.FACE_RECOGNITION &&
+                    decoded.detections.any { it.embedding == null }
+                ) {
+                    val lazyBmp = faceBitmapSupplier?.invoke()
+                    if (lazyBmp != null) {
+                        decoded.detections.map { det ->
+                            if (det.embedding != null) {
+                                det
+                            } else {
+                                val sig = TensorPreprocessor.extractAppearanceSignature(lazyBmp, det.box)
+                                val match = TaskOutputDecoders.matchEmbedding(sig, enrolledFaces, minSimilarity = 0.72f)
+                                det.copy(
+                                    matchedFaceName = match?.first,
+                                    matchedFaceScore = match?.second,
+                                    isEnrolledFace = match != null,
+                                    embedding = sig,
+                                )
+                            }
                         }
+                    } else {
+                        decoded.detections
                     }
                 } else {
                     decoded.detections
@@ -438,7 +483,7 @@ class OnnxEngineManager {
                     enableTracking = useTracking,
                 )
 
-                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000f
+                val elapsedMs = (System.nanoTime() - pipelineStartNs) / 1_000_000f
                 val fps = recordFrameAndGetFps(nowMs)
 
                 InferenceFrameResult(

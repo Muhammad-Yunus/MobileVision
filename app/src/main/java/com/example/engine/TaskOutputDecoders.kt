@@ -41,8 +41,41 @@ object TaskOutputDecoders {
         val data: FloatArray,
     )
 
+    private class OutputScratch {
+        val buffers = ArrayList<FloatArray>(4)
+        var bestScores = FloatArray(0)
+        var bestClasses = IntArray(0)
+
+        fun obtainBuffer(index: Int, count: Int): FloatArray {
+            while (buffers.size <= index) {
+                buffers.add(FloatArray(0))
+            }
+            val current = buffers[index]
+            if (current.size == count) {
+                return current
+            }
+            val fresh = FloatArray(count)
+            buffers[index] = fresh
+            return fresh
+        }
+
+        fun obtainAnchorScratch(numAnchors: Int): Pair<FloatArray, IntArray> {
+            if (bestScores.size < numAnchors) {
+                bestScores = FloatArray(numAnchors)
+                bestClasses = IntArray(numAnchors)
+            }
+            return bestScores to bestClasses
+        }
+    }
+
+    private val outputScratch = object : ThreadLocal<OutputScratch>() {
+        override fun initialValue(): OutputScratch = OutputScratch()
+    }
+
     fun extractTensors(result: OrtSession.Result): List<RawTensor> {
-        val list = mutableListOf<RawTensor>()
+        val scratch = outputScratch.get()!!
+        val list = ArrayList<RawTensor>(4)
+        var idx = 0
         for (entry in result) {
             val tensor = entry.value as? OnnxTensor ?: continue
             val info = tensor.info
@@ -51,31 +84,45 @@ object TaskOutputDecoders {
                 OnnxJavaType.FLOAT -> {
                     val fb = tensor.floatBuffer
                     fb.rewind()
-                    FloatArray(fb.remaining()).also { fb.get(it) }
+                    val count = fb.remaining()
+                    scratch.obtainBuffer(idx, count).also { fb.get(it, 0, count) }
                 }
                 OnnxJavaType.INT64 -> {
                     val lb = tensor.longBuffer
                     lb.rewind()
-                    FloatArray(lb.remaining()) { lb.get().toFloat() }
+                    val count = lb.remaining()
+                    scratch.obtainBuffer(idx, count).also { out ->
+                        for (i in 0 until count) out[i] = lb.get().toFloat()
+                    }
                 }
                 OnnxJavaType.INT32 -> {
                     val ib = tensor.intBuffer
                     ib.rewind()
-                    FloatArray(ib.remaining()) { ib.get().toFloat() }
+                    val count = ib.remaining()
+                    scratch.obtainBuffer(idx, count).also { out ->
+                        for (i in 0 until count) out[i] = ib.get().toFloat()
+                    }
                 }
                 OnnxJavaType.UINT8 -> {
                     val bb = tensor.byteBuffer
                     bb.rewind()
-                    FloatArray(bb.remaining()) { (bb.get().toInt() and 0xFF).toFloat() }
+                    val count = bb.remaining()
+                    scratch.obtainBuffer(idx, count).also { out ->
+                        for (i in 0 until count) out[i] = (bb.get().toInt() and 0xFF).toFloat()
+                    }
                 }
                 OnnxJavaType.FLOAT16 -> {
                     val sb = tensor.shortBuffer
                     sb.rewind()
-                    FloatArray(sb.remaining()) { halfBitsToFloat(sb.get().toInt() and 0xFFFF) }
+                    val count = sb.remaining()
+                    scratch.obtainBuffer(idx, count).also { out ->
+                        for (i in 0 until count) out[i] = halfBitsToFloat(sb.get().toInt() and 0xFFFF)
+                    }
                 }
                 else -> FloatArray(0)
             }
             list.add(RawTensor(entry.key, shape, data))
+            idx++
         }
         return list
     }
@@ -301,33 +348,53 @@ object TaskOutputDecoders {
         // Detect normalized coords vs pixel coords AND logit vs probability scores across sample anchors
         var maxCoord = 0f
         var needsSigmoid = false
-        val sample = min(numAnchors, 96)
+        val sample = min(numAnchors, 64)
         for (a in 0 until sample) {
             maxCoord = max(maxCoord, data[a])
             maxCoord = max(maxCoord, data[numAnchors + a])
             maxCoord = max(maxCoord, data[numAnchors * 2 + a])
             maxCoord = max(maxCoord, data[numAnchors * 3 + a])
-            for (c in 0 until numClasses) {
-                val raw = data[(4 + c) * numAnchors + a]
-                if (raw < -0.05f || raw > 1.05f) {
-                    needsSigmoid = true
+            if (!needsSigmoid) {
+                for (c in 0 until numClasses) {
+                    val raw = data[(4 + c) * numAnchors + a]
+                    if (raw < -0.05f || raw > 1.05f) {
+                        needsSigmoid = true
+                        break
+                    }
                 }
             }
         }
         val isNorm = maxCoord <= 1.5f
 
-        val candidates = mutableListOf<DetectionResult>()
-        for (a in 0 until numAnchors) {
-            var bestScore = Float.NEGATIVE_INFINITY
-            var bestClass = 0
-            for (c in 0 until numClasses) {
-                val score = data[(4 + c) * numAnchors + a]
-                if (score > bestScore) {
-                    bestScore = score
-                    bestClass = c
+        // Cache-friendly sequential pass: scan [class][anchor] sequentially instead of striding
+        // 8,400 elements across 80 classes per anchor (avoids ~672k L1 cache misses/frame).
+        val (bestScores, bestClasses) = outputScratch.get()!!.obtainAnchorScratch(numAnchors)
+        System.arraycopy(data, 4 * numAnchors, bestScores, 0, numAnchors)
+        java.util.Arrays.fill(bestClasses, 0, numAnchors, 0)
+        for (c in 1 until numClasses) {
+            val rowBase = (4 + c) * numAnchors
+            for (a in 0 until numAnchors) {
+                val s = data[rowBase + a]
+                if (s > bestScores[a]) {
+                    bestScores[a] = s
+                    bestClasses[a] = c
                 }
             }
-            val finalScore = if (needsSigmoid) sigmoid(bestScore) else bestScore
+        }
+
+        // Since sigmoid is monotonically increasing, filter anchors before calling exp() or reading bboxes
+        val rawThreshold = if (needsSigmoid) {
+            val clamped = confThreshold.coerceIn(0.001f, 0.999f)
+            kotlin.math.ln(clamped / (1f - clamped))
+        } else {
+            confThreshold
+        }
+
+        val candidates = mutableListOf<DetectionResult>()
+        for (a in 0 until numAnchors) {
+            val rawBest = bestScores[a]
+            if (rawBest < rawThreshold) continue
+            val finalScore = if (needsSigmoid) sigmoid(rawBest) else rawBest
             if (finalScore < confThreshold) continue
 
             val cx = data[a]
@@ -337,6 +404,7 @@ object TaskOutputDecoders {
             val box = mapCenterWhToNormalizedBox(cx, cy, w, h, isNorm, transform)
             if (box.width <= 0.005f || box.height <= 0.005f) continue
 
+            val bestClass = bestClasses[a]
             candidates.add(
                 DetectionResult(
                     box = box,

@@ -1,9 +1,9 @@
 package com.example.camera
 
-import android.graphics.Bitmap
 import android.util.Size
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -19,24 +19,22 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 fun CameraPreviewViewport(
     useFrontCamera: Boolean,
     targetWidth: Int,
     targetHeight: Int,
-    onFrameBitmap: (Bitmap) -> Unit,
+    onImageProxy: (ImageProxy, Boolean) -> Unit,
     onCameraBindError: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
-    val latestOnFrame by rememberUpdatedState(onFrameBitmap)
+    val latestOnImage by rememberUpdatedState(onImageProxy)
     val latestOnError by rememberUpdatedState(onCameraBindError)
+    val latestMirror by rememberUpdatedState(useFrontCamera)
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
-    val isBusy = remember { AtomicBoolean(false) }
-
     val previewViewRef = remember { arrayOfNulls<PreviewView>(1) }
 
     DisposableEffect(Unit) {
@@ -50,7 +48,8 @@ fun CameraPreviewViewport(
         factory = { ctx ->
             PreviewView(ctx).apply {
                 scaleType = PreviewView.ScaleType.FILL_CENTER
-                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                // PERFORMANCE uses SurfaceView hardware overlay instead of TextureView copy overhead
+                implementationMode = PreviewView.ImplementationMode.PERFORMANCE
                 previewViewRef[0] = this
             }
         },
@@ -93,21 +92,14 @@ fun CameraPreviewViewport(
                     .build()
 
                 imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
-                    if (!isBusy.compareAndSet(false, true)) {
-                        imageProxy.close()
-                        return@setAnalyzer
-                    }
                     try {
-                        val bitmap = CameraFrameProcessor.imageProxyToUprightBitmap(
-                            imageProxy = imageProxy,
-                            mirrorHorizontally = useFrontCamera,
-                        )
-                        latestOnFrame(bitmap)
+                        // Non-blocking handoff: ViewModel copies raw plane bytes in <1ms so CameraX
+                        // buffer is closed immediately without waiting on preprocessing or inference.
+                        latestOnImage(imageProxy, latestMirror)
                     } catch (_: Throwable) {
                         // Ignore dropped frame errors
                     } finally {
                         imageProxy.close()
-                        isBusy.set(false)
                     }
                 }
 

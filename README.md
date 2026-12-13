@@ -24,11 +24,12 @@
 **Mobile Vision** executes local computer vision pipelines directly on Android hardware without cloud round-trips. Load any compatible `.onnx` model alongside optional `.json` manifests or `.txt` label lists, hot-swap models at runtime without restarting the camera session, and visualize bounding boxes, keypoints, object trajectories, face embeddings, crossing counters, and dwell-time zones in real time.
 
 ### Highlights
-- **Hardware-Accelerated ONNX Inference** — Powered by **ONNX Runtime Mobile `1.24.3`** with `Auto (Best EP)`, **Android NNAPI (`NNAPIFlags.USE_FP16`)** for NPU/GPU delegation, **XNNPACK** (ARM NEON / KleidiAI SIMD) with `session.intra_op.allow_spinning = 0` spin-lock elimination, optional **Qualcomm QNN HTP** auto-detection, and cascading session fallbacks.
-- **Zero-Allocation Tensor Pipeline** — Reuses `ThreadLocal` letterbox `Bitmap`, pixel arrays, and native direct `FloatBuffer`/`ByteBuffer` with precomputed affine normalization and single bulk JNI transfers (`~5 MB/frame` GC pressure eliminated).
-- **Real-Time CameraX Pipeline** — Lifecycle-aware `ProcessCameraProvider` with drop-oldest `STRATEGY_KEEP_ONLY_LATEST` backpressure and automatic rotation/front-mirror alignment.
+- **Hardware-Accelerated ONNX Inference** — Powered by **ONNX Runtime Mobile `1.24.3`** with `Auto (Best EP)`, **Android NNAPI (`NNAPIFlags.USE_FP16`)** for NPU/GPU delegation, **XNNPACK** (ARM NEON / KleidiAI SIMD) with `session.intra_op.allow_spinning = 0` & `session.dynamic_block_base = 4`, optional **Qualcomm QNN HTP** auto-detection, and cascading session fallbacks.
+- **2-Stage Non-Blocking Inference Pipeline** — Decouples CameraX ingress (`SurfaceView` `PERFORMANCE` mode + `< 1 ms` raw RGBA plane copy into a 6-slot `RawCameraFrame` pool) from dedicated **Preprocess (`mv-preprocess`)** and **ORT Inference (`mv-ort-infer`)** workers using triple-buffered native direct tensors so preprocessing never stalls ORT or CameraX.
+- **Zero-Bitmap Fused LUT Preprocessing & Cache-Friendly Decoding** — Directly packs rotated, mirrored, letterboxed `RawCameraFrame` bytes into NCHW/NHWC `FloatBuffer`/`ShortBuffer` (`FLOAT16`)/`ByteBuffer` via precomputed 256-entry normalization LUTs and sequential channel-major YOLO output scanning (`ThreadLocal` buffers, zero per-frame `Bitmap` allocations).
+- **Draw-Phase Native Canvas Rendering** — `VisionOverlayCanvas` isolates live telemetry updates (`StateFlow<VisionOverlayState>`) into the Compose draw phase and renders via `android.graphics.Canvas` with cached `Paint`, `Path`, and `RectF` instances — eliminating per-frame `TextMeasurer` allocations and screen recomposition.
 - **Static Image Inference** — Zero-permission Android Photo Picker (`PickVisualMedia`) with EXIF orientation decoding through the exact same ONNX pipeline.
-- **Dynamic ONNX Loader & Runtime Hot-Swap** — SAF document import (`OpenDocument`), embedded Ultralytics `names`/`task` metadata extraction, automatic input/output tensor shape & `FLOAT16` output introspection, and thread-safe session swapping.
+- **Dynamic ONNX Loader & Runtime Hot-Swap** — SAF document import (`OpenDocument`), embedded Ultralytics `names`/`task` metadata extraction, automatic input/output tensor shape & `FP32`/`FP16`/`UINT8` I/O support, and thread-safe session swapping.
 - **Multi-Task Output Decoders** — Supports YOLOv5/v8/v11, NMS-exported `[1, N, 6]`/`[1, N, 7]`, SSD/UltraFace multi-tensor, COCO 17-keypoint Pose, Image Classification softmax, and Face Recognition L2-normalized cosine matching.
 - **Spatial Analytics & Tracking** — IoU + centroid multi-object tracking with motion trails, directed `IN`/`OUT` line crossing, and interactive draggable `Zone A` polygon occupancy + dwell-time calculation.
 
@@ -130,19 +131,19 @@ Mobile Vision/
 
 ## App System Architecture
 
-Mobile Vision follows a **unidirectional MVVM + dedicated single-thread inference architecture**, keeping UI recomposition smooth while isolating tensor preprocessing and ONNX Runtime execution off the main thread.
+Mobile Vision follows a **unidirectional MVVM + 2-stage non-blocking Producer-Consumer pipeline**, isolating CameraX ingress, fused tensor preprocessing, ONNX Runtime inference, and Draw-phase native `Canvas` rendering onto separate execution stages with zero per-frame `Bitmap` generation.
 
 ```mermaid
 flowchart LR
-    subgraph Input["1. Input Sources"]
-        CAM["CameraX Preview + ImageAnalysis<br/>(STRATEGY_KEEP_ONLY_LATEST)"]
+    subgraph Input["1. Non-Blocking Input Stage"]
+        CAM["CameraX SurfaceView (PERFORMANCE)<br/>&lt;1ms RawCameraFrame Copy (6-Slot Pool)"]
         GAL["Photo Picker (PickVisualMedia)<br/>+ ExifInterface Decoder"]
     end
 
-    subgraph Engine["2. High-Performance Local ONNX Engine (Dedicated Executor)"]
-        PREP["TensorPreprocessor<br/>Reusable Buffers + Bulk Native Copy"]
-        ORT["OnnxEngineManager (ORT 1.24.3)<br/>NNAPI FP16 + XNNPACK SIMD / QNN<br/>Spin-Lock Off • Atomic Hot-Swap Lock"]
-        DEC["TaskOutputDecoders<br/>YOLO / NMS / SSD / Pose / Cls / Face"]
+    subgraph Engine["2. Pipelined 2-Stage ONNX Engine"]
+        PREP["Stage 1 (mv-preprocess)<br/>Fused LUT Raw→Tensor • 3-Slot DirectBuffers"]
+        ORT["Stage 2 (mv-ort-infer • ORT 1.24.3)<br/>NNAPI FP16 + XNNPACK SIMD / QNN<br/>Spin-Lock Off • Atomic Hot-Swap Lock"]
+        DEC["TaskOutputDecoders<br/>Sequential L1-Cache Scan • ThreadLocal Buffers"]
         TRK["VisionTrackerAndAnalytics<br/>IoU Tracker • Line Cross • Zone Dwell"]
     end
 
@@ -151,10 +152,10 @@ flowchart LR
         DS["SettingsRepository<br/>Jetpack DataStore"]
     end
 
-    subgraph UI["4. Compose Presentation Layer"]
-        VM["VisionViewModel<br/>StateFlow&lt;VisionUiState&gt;"]
-        HUD["5-Tab Frosted Slate-Glass UI<br/>Home • Models • Camera • Analytics • Settings"]
-        CANVAS["VisionOverlayCanvas<br/>Mapped Boxes • Trails • Zone A"]
+    subgraph UI["4. Zero-Recomposition Presentation"]
+        VM["VisionViewModel<br/>StateFlow&lt;VisionOverlayState&gt; + uiState"]
+        HUD["5-Tab Frosted Slate-Glass UI<br/>Leaf-Isolated Live Badges"]
+        CANVAS["VisionOverlayCanvas<br/>Draw-Phase Native Canvas + Cached Paints"]
     end
 
     CAM --> VM
@@ -167,11 +168,11 @@ flowchart LR
 ```
 
 ### Hardware Acceleration & Performance Engineering
-1. **Tiered Hardware Acceleration (`OnnxEngineManager`)** — `Auto (Best EP)` probes `OrtEnvironment.getAvailableProviders()` at runtime and configures `OrtSession.SessionOptions` in priority order: Qualcomm `QNN HTP` (when available on-device) → `NNAPI (NNAPIFlags.USE_FP16)` + `XNNPACK` hybrid fallback for unsupported ops → `XNNPACK` SIMD (`intra_op_num_threads`) → `Standard CPU`. If an OEM NNAPI HAL rejects a graph op during `createSession()`, the loader automatically cascades to `XNNPACK` without crashing.
-2. **Thread Contention & Thermal Elimination** — When `XNNPACK` owns compute threads, ONNX Runtime configures `session.intra_op.allow_spinning = "0"`, `setIntraOpNumThreads(1)`, `setInterOpNumThreads(1)`, `ExecutionMode.SEQUENTIAL`, `setMemoryPatternOptimization(true)`, and `session.set_denormal_as_zero = "1"`, preventing ORT/XNNPACK thread-pool contention and CPU thermal throttling.
-3. **Zero-Allocation Frame Preprocessing** — `CameraFrameProcessor` and `TensorPreprocessor` reuse `ThreadLocal` scratch `Bitmap`, `IntArray`, `ByteArray`, and native direct `FloatBuffer`/`ByteBuffer` instances, replacing 1.2M per-channel JNI `Buffer.put()` calls per `640x640` frame with precomputed affine normalization + one bulk native `FloatBuffer.put()` copy.
-4. **Backpressure & Hot-Swap Safety** — `CameraFrameProcessor` drops stale camera frames whenever inference is busy (`STRATEGY_KEEP_ONLY_LATEST`), and `OnnxEngineManager` guards session swaps with a read/write lock.
-5. **Accurate Coordinate Un-Mapping** — `TensorPreprocessor` computes letterbox pad/scale factors and `VisionOverlayCanvas` maps normalized detections back into `FillCenter` (CameraX) or `Fit` (Static Image) viewport coordinates.
+1. **Tiered Hardware Acceleration (`OnnxEngineManager`)** — `Auto (Best EP)` probes `OrtEnvironment.getAvailableProviders()` at runtime and configures `OrtSession.SessionOptions` in priority order: Qualcomm `QNN HTP` → `NNAPI (NNAPIFlags.USE_FP16)` + `XNNPACK` hybrid fallback → `XNNPACK` SIMD (`intra_op_num_threads`) → `Standard CPU`. If an OEM NNAPI HAL rejects a graph op during `createSession()`, the loader automatically cascades to `XNNPACK` without crashing.
+2. **Thread Contention & Thermal Elimination** — When `XNNPACK` owns compute threads, ONNX Runtime configures `session.intra_op.allow_spinning = "0"`, `setIntraOpNumThreads(1)`, `setInterOpNumThreads(1)`, `ExecutionMode.SEQUENTIAL`, `setMemoryPatternOptimization(true)`, `session.dynamic_block_base = "4"`, and `session.set_denormal_as_zero = "1"`.
+3. **2-Stage Pipelined Non-Blocking Execution** — `CameraPreviewViewport` copies RGBA plane bytes into a pooled `RawCameraFrame` in `< 1 ms` and closes `ImageProxy` immediately. Stage 1 (`mv-preprocess`) builds the next tensor in a triple-buffered native `DirectBuffer` while Stage 2 (`mv-ort-infer`) executes `session.run()` concurrently on the previous buffer.
+4. **Zero-Bitmap Fused LUT Preprocessing & Cache-Friendly Decoding** — `TensorPreprocessor` fuses rotation (`0°`/`90°`/`180°`/`270°`), front-camera mirroring, letterbox scaling, and 256-entry normalization LUT lookups directly from raw camera bytes, while `TaskOutputDecoders` scans `[class][anchor]` sequentially in `ThreadLocal` buffers to avoid L1 cache thrashing.
+5. **Draw-Phase Native Canvas Isolation** — `VisionOverlayCanvas` reads `State<VisionOverlayState>` strictly inside `Canvas { ... }` and renders boxes, trajectories, keypoints, and pill labels directly via `android.graphics.Canvas` with cached `Paint`/`Path`/`RectF` objects, avoiding Compose recompositions and `TextMeasurer` allocations on every frame.
 
 ---
 
@@ -199,7 +200,7 @@ flowchart LR
 - An Android device or emulator running **Android 7.0 (API 24)+** (physical device recommended for CameraX & NNAPI benchmarking).
 
 ### 1. Prepare Local `.onnx` Models (Optional Pre-Bundling)
-You can import `.onnx` models directly at runtime via **Models → Import .onnx**, or bundle them into the APK before building:
+You can import `.onnx` models directly at runtime via **Models → Import .onnx** (including standard Ultralytics exports such as `YOLO("yolo11n.pt").export(format="onnx", imgsz=640)`—if NNAPI rejects YOLO11 `Split` ops on a device, the engine automatically falls back to `XNNPACK SIMD`), or bundle them into the APK before building:
 1. Place `.onnx` files (plus optional `<model_name>.json` manifest or `<model_name>.txt` labels) inside `app/src/main/assets/models/`.
 2. Sample manifest format:
    ```json

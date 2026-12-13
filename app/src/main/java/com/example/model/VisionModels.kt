@@ -206,6 +206,17 @@ data class InferenceMetrics(
     val providerActive: String = ExecutionProviderOption.AUTO.label,
 )
 
+data class VisionOverlayState(
+    val detections: List<DetectionResult> = emptyList(),
+    val analytics: AnalyticsSnapshot = AnalyticsSnapshot(),
+    val liveFrameWidth: Int = 640,
+    val liveFrameHeight: Int = 480,
+    val fps: Int = 0,
+    val latencyMs: Float = 0f,
+    val detectionCount: Int = 0,
+    val topClassification: String? = null,
+)
+
 @Serializable
 data class FaceEnrollment(
     val id: String,

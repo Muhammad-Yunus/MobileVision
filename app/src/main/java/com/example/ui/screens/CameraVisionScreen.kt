@@ -2,11 +2,11 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.ImageProxy
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -77,10 +77,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.camera.CameraPreviewViewport
 import com.example.model.FaceEnrollment
 import com.example.model.InputSourceMode
+import com.example.model.VisionOverlayState
 import com.example.model.VisionTaskMode
 import com.example.ui.VisionUiState
 import com.example.ui.components.FloatingVisionHeaderCard
@@ -98,11 +100,13 @@ import com.example.ui.theme.VisionTextMuted
 import com.example.ui.theme.VisionTextPrimary
 import com.example.ui.theme.VisionTextSecondary
 import java.io.File
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun CameraVisionScreen(
     state: VisionUiState,
-    onCameraFrame: (Bitmap) -> Unit,
+    overlayState: StateFlow<VisionOverlayState>,
+    onCameraImage: (ImageProxy, Boolean) -> Unit,
     onCameraError: (String) -> Unit,
     onConfidenceChange: (Float) -> Unit,
     onTaskModeChange: (VisionTaskMode) -> Unit,
@@ -146,7 +150,7 @@ fun CameraVisionScreen(
                             useFrontCamera = state.settings.useFrontCamera,
                             targetWidth = state.settings.targetResolutionWidth,
                             targetHeight = state.settings.targetResolutionHeight,
-                            onFrameBitmap = onCameraFrame,
+                            onImageProxy = onCameraImage,
                             onCameraBindError = onCameraError,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -183,29 +187,17 @@ fun CameraVisionScreen(
                 }
             }
 
-            // 2. Real-time Computer Vision Canvas Overlay
-            val sourceW = if (state.inputSourceMode == InputSourceMode.STATIC_IMAGE) {
-                state.staticImageWidth.coerceAtLeast(1)
-            } else {
-                state.liveFrameWidth.coerceAtLeast(1)
-            }
-            val sourceH = if (state.inputSourceMode == InputSourceMode.STATIC_IMAGE) {
-                state.staticImageHeight.coerceAtLeast(1)
-            } else {
-                state.liveFrameHeight.coerceAtLeast(1)
-            }
-
+            // 2. Hardware-accelerated Draw-phase Computer Vision Canvas Overlay
             VisionOverlayCanvas(
-                detections = state.detections,
-                sourceWidth = sourceW,
-                sourceHeight = sourceH,
+                overlayStateFlow = overlayState,
+                staticSourceWidth = state.staticImageWidth.coerceAtLeast(1),
+                staticSourceHeight = state.staticImageHeight.coerceAtLeast(1),
                 isFillCenter = state.inputSourceMode == InputSourceMode.LIVE_CAMERA,
                 taskMode = state.activeTaskMode,
                 showTrajectories = state.settings.showTrajectories,
                 showZoneAndLine = state.activeTaskMode == VisionTaskMode.LINE_CROSSING,
                 lineConfig = state.lineConfig,
                 zoneConfig = state.zoneConfig,
-                analytics = state.analytics,
                 modifier = Modifier.fillMaxSize(),
             )
 
@@ -218,12 +210,11 @@ fun CameraVisionScreen(
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                FloatingVisionHeaderCard(
+                LiveCameraHeaderCard(
                     title = state.activeTaskMode.title,
                     modelFileName = state.activeModel?.fileName,
-                    fps = state.metrics.fps,
-                    latencyMs = state.metrics.latencyMs,
                     inputSourceMode = state.inputSourceMode,
+                    overlayState = overlayState,
                 )
 
                 Row(
@@ -280,39 +271,14 @@ fun CameraVisionScreen(
                         state.activeTaskMode == VisionTaskMode.TRACKING ||
                         state.activeTaskMode == VisionTaskMode.LINE_CROSSING
                     ) {
-                        IosGlassSurface(
-                            shape = RoundedCornerShape(12.dp),
-                            baseAlpha = 0.56f,
-                            overCamera = true,
-                            elevation = 8.dp,
-                        ) {
-                            Text(
-                                text = "Tracked: ${state.analytics.trackedCount} | Total Cross: ${state.analytics.totalLineCross}",
-                                style = MonoMetricStyle,
-                                color = VisionTextPrimary,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            )
-                        }
+                        LiveTrackingPill(overlayState = overlayState)
                     }
                 }
 
-                state.metrics.topClassification?.let { cls ->
-                    IosGlassSurface(
-                        shape = RoundedCornerShape(12.dp),
-                        baseAlpha = 0.62f,
-                        overCamera = true,
-                        accentBorderColor = VisionEmerald,
-                        elevation = 8.dp,
-                        modifier = Modifier.align(Alignment.CenterHorizontally),
-                    ) {
-                        Text(
-                            text = "Top Class: $cls",
-                            style = MonoMetricStyle,
-                            color = VisionEmerald,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        )
-                    }
-                }
+                LiveTopClassificationBanner(
+                    overlayState = overlayState,
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                )
             }
 
             // 4. Bottom Frosted-Glass Controls Stack positioned cleanly above floating glass bottom nav bar
@@ -349,24 +315,7 @@ fun CameraVisionScreen(
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "FPS: ${state.metrics.fps} • ${"%.1f".format(state.metrics.latencyMs)}ms",
-                                style = MonoMetricStyle,
-                                color = VisionTextPrimary,
-                                maxLines = 1,
-                            )
-                            Text(
-                                text = "Detections: ${state.metrics.detectionCount}",
-                                style = MonoMetricStyle,
-                                color = if (state.metrics.detectionCount > 0) VisionEmerald else VisionTextSecondary,
-                                maxLines = 1,
-                            )
-                        }
+                        LiveDetectionMetricsRow(overlayState = overlayState)
 
                         val activeLabels = state.activeModel?.labels.orEmpty()
                         if (activeLabels.isNotEmpty() && activeLabels.size <= 5) {
@@ -452,6 +401,93 @@ fun CameraVisionScreen(
                 onEnrollFaceFromUri(name, uri)
                 showEnrollDialog = false
             },
+        )
+    }
+}
+
+@Composable
+private fun LiveCameraHeaderCard(
+    title: String,
+    modelFileName: String?,
+    inputSourceMode: InputSourceMode,
+    overlayState: StateFlow<VisionOverlayState>,
+) {
+    val overlay by overlayState.collectAsStateWithLifecycle()
+    FloatingVisionHeaderCard(
+        title = title,
+        modelFileName = modelFileName,
+        fps = overlay.fps,
+        latencyMs = overlay.latencyMs,
+        inputSourceMode = inputSourceMode,
+    )
+}
+
+@Composable
+private fun LiveTrackingPill(
+    overlayState: StateFlow<VisionOverlayState>,
+) {
+    val overlay by overlayState.collectAsStateWithLifecycle()
+    IosGlassSurface(
+        shape = RoundedCornerShape(12.dp),
+        baseAlpha = 0.56f,
+        overCamera = true,
+        elevation = 8.dp,
+    ) {
+        Text(
+            text = "Tracked: ${overlay.analytics.trackedCount} | Total Cross: ${overlay.analytics.totalLineCross}",
+            style = MonoMetricStyle,
+            color = VisionTextPrimary,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+        )
+    }
+}
+
+@Composable
+private fun LiveTopClassificationBanner(
+    overlayState: StateFlow<VisionOverlayState>,
+    modifier: Modifier = Modifier,
+) {
+    val overlay by overlayState.collectAsStateWithLifecycle()
+    overlay.topClassification?.let { cls ->
+        IosGlassSurface(
+            shape = RoundedCornerShape(12.dp),
+            baseAlpha = 0.62f,
+            overCamera = true,
+            accentBorderColor = VisionEmerald,
+            elevation = 8.dp,
+            modifier = modifier,
+        ) {
+            Text(
+                text = "Top Class: $cls",
+                style = MonoMetricStyle,
+                color = VisionEmerald,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun LiveDetectionMetricsRow(
+    overlayState: StateFlow<VisionOverlayState>,
+) {
+    val overlay by overlayState.collectAsStateWithLifecycle()
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "FPS: ${overlay.fps} • ${"%.1f".format(overlay.latencyMs)}ms",
+            style = MonoMetricStyle,
+            color = VisionTextPrimary,
+            maxLines = 1,
+        )
+        Text(
+            text = "Detections: ${overlay.detectionCount}",
+            style = MonoMetricStyle,
+            color = if (overlay.detectionCount > 0) VisionEmerald else VisionTextSecondary,
+            maxLines = 1,
         )
     }
 }

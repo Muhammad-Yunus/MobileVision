@@ -52,7 +52,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.model.VisionOverlayState
 import com.example.ui.VisionUiState
 import com.example.ui.components.IosGlassSurface
 import com.example.ui.components.SectionOverline
@@ -69,10 +71,12 @@ import com.example.ui.theme.VisionTextMuted
 import com.example.ui.theme.VisionTextPrimary
 import com.example.ui.theme.VisionTextSecondary
 import com.example.ui.theme.VisionViolet
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun HomeScreen(
     state: VisionUiState,
+    overlayState: StateFlow<VisionOverlayState>,
     onOpenModels: () -> Unit,
     onLaunchLiveCamera: () -> Unit,
     onPickStaticImage: (Uri) -> Unit,
@@ -81,6 +85,7 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val liveOverlay by overlayState.collectAsStateWithLifecycle()
     val galleryPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
@@ -210,7 +215,7 @@ fun HomeScreen(
                         HomeMenuGlassCard(
                             title = "Zone Analytics",
                             subtitle = "Crossing IN/OUT & dwell",
-                            badgeText = "${state.analytics.totalLineCross} Cross",
+                            badgeText = "${liveOverlay.analytics.totalLineCross} Cross",
                             icon = Icons.Rounded.Analytics,
                             accentColor = VisionAmber,
                             testTag = "home_card_analytics",
@@ -252,6 +257,7 @@ fun HomeScreen(
                 item {
                     ActivePipelineSummaryCard(
                         state = state,
+                        overlay = liveOverlay,
                         onOpenCamera = onLaunchLiveCamera,
                     )
                 }
@@ -468,6 +474,7 @@ private fun HomeMenuGlassCard(
 @Composable
 private fun ActivePipelineSummaryCard(
     state: VisionUiState,
+    overlay: VisionOverlayState,
     onOpenCamera: () -> Unit,
 ) {
     IosGlassSurface(
@@ -496,7 +503,7 @@ private fun ActivePipelineSummaryCard(
                     color = VisionTextMuted,
                 )
                 Text(
-                    text = "${state.activeTaskMode.title} • ${state.metrics.fps} FPS • ${"%.1f".format(state.metrics.latencyMs)}ms",
+                    text = "${state.activeTaskMode.title} • ${overlay.fps} FPS • ${"%.1f".format(overlay.latencyMs)}ms",
                     style = MonoMetricStyle,
                     color = VisionTextPrimary,
                     maxLines = 1,
@@ -510,7 +517,7 @@ private fun ActivePipelineSummaryCard(
                         .background(VisionBorder.copy(alpha = 0.35f)),
                 )
                 Text(
-                    text = "Tracked: ${state.analytics.trackedCount}  |  Zone Occupancy: ${state.analytics.zoneOccupancy}  |  Total: ${state.analytics.totalCounted}",
+                    text = "Tracked: ${overlay.analytics.trackedCount}  |  Zone Occupancy: ${overlay.analytics.zoneOccupancy}  |  Total: ${overlay.analytics.totalCounted}",
                     style = MaterialTheme.typography.bodySmall,
                     color = VisionTextSecondary,
                     maxLines = 1,

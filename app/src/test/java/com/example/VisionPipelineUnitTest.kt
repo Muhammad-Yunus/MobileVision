@@ -2,6 +2,7 @@ package com.example
 
 import com.example.data.SettingsRepository
 import com.example.engine.LetterboxTransform
+import com.example.engine.RawFrameMappingHelper
 import com.example.engine.TaskOutputDecoders
 import com.example.engine.VisionTrackerAndAnalytics
 import com.example.model.DetectionResult
@@ -290,5 +291,42 @@ class VisionPipelineUnitTest {
         assertEquals("mouse", out.detections.first().label)
         assertEquals(64, out.detections.first().classId)
         assertEquals(0.87f, out.detections.first().confidence, 0.001f)
+    }
+
+    @Test
+    fun rawFrameMappingHelper_mapsRotationsAndMirrorOffsetsCorrectly() {
+        // 4x2 raw frame rotated 90 deg becomes 2x4 upright, letterboxed into 4x4 (padX=1..3, activeY=0..4)
+        val rot90 = RawFrameMappingHelper.buildAxisByteOffsets(
+            rawWidth = 4,
+            rawHeight = 2,
+            rowStride = 16,
+            pixelStride = 4,
+            rotationDegrees = 90,
+            mirrorHorizontally = false,
+            targetWidth = 4,
+            targetHeight = 4,
+        )
+        assertEquals(1, rot90.activeX0)
+        assertEquals(3, rot90.activeX1)
+        assertEquals(0, rot90.activeY0)
+        assertEquals(4, rot90.activeY1)
+        // Top-left of upright (ux=0 at tx=1, uy=0 at ty=0) comes from raw (rx=0, ry=1) -> byteOffset 1*16 + 0 = 16
+        assertEquals(16, rot90.xTerms[1] + rot90.yTerms[0])
+        // Bottom-right of upright (ux=1 at tx=2, uy=3 at ty=3) comes from raw (rx=3, ry=0) -> byteOffset 0*16 + 3*4 = 12
+        assertEquals(12, rot90.xTerms[2] + rot90.yTerms[3])
+
+        // Verify horizontal mirroring swaps left/right raw columns cleanly at 0 deg
+        val mirror0 = RawFrameMappingHelper.buildAxisByteOffsets(
+            rawWidth = 4,
+            rawHeight = 4,
+            rowStride = 16,
+            pixelStride = 4,
+            rotationDegrees = 0,
+            mirrorHorizontally = true,
+            targetWidth = 4,
+            targetHeight = 4,
+        )
+        assertEquals(12, mirror0.xTerms[0])
+        assertEquals(0, mirror0.xTerms[3])
     }
 }

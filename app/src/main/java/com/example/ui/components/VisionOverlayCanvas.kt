@@ -1,5 +1,10 @@
 package com.example.ui.components
 
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Typeface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,57 +15,54 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.TextMeasurer
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.drawText
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.res.ResourcesCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
 import com.example.model.AnalyticsSnapshot
 import com.example.model.DetectionResult
 import com.example.model.LineCrossingConfig
 import com.example.model.NormalizedPoint
+import com.example.model.VisionOverlayState
 import com.example.model.VisionTaskMode
 import com.example.model.ZonePolygonConfig
-import com.example.ui.theme.InterFontFamily
-import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.VisionAmber
 import com.example.ui.theme.VisionBlue
 import com.example.ui.theme.VisionCoral
 import com.example.ui.theme.VisionCyan
 import com.example.ui.theme.VisionEmerald
 import com.example.ui.theme.VisionTextPrimary
+import java.util.Locale
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+import kotlinx.coroutines.flow.StateFlow
 
-private val BOX_PALETTE = listOf(
-    VisionCyan,
-    VisionEmerald,
-    VisionCoral,
-    VisionBlue,
-    VisionAmber,
+private val BOX_PALETTE_ARGB = intArrayOf(
+    VisionCyan.toArgb(),
+    VisionEmerald.toArgb(),
+    VisionCoral.toArgb(),
+    VisionBlue.toArgb(),
+    VisionAmber.toArgb(),
 )
 
-private val COCO_SKELETON = listOf(
-    0 to 1, 0 to 2, 1 to 3, 2 to 4,
-    5 to 6, 5 to 7, 7 to 9, 6 to 8, 8 to 10,
-    5 to 11, 6 to 12, 11 to 12,
-    11 to 13, 13 to 15, 12 to 14, 14 to 16,
+private val COCO_SKELETON = arrayOf(
+    intArrayOf(0, 1), intArrayOf(0, 2), intArrayOf(1, 3), intArrayOf(2, 4),
+    intArrayOf(5, 6), intArrayOf(5, 7), intArrayOf(7, 9), intArrayOf(6, 8), intArrayOf(8, 10),
+    intArrayOf(5, 11), intArrayOf(6, 12), intArrayOf(11, 12),
+    intArrayOf(11, 13), intArrayOf(13, 15), intArrayOf(12, 14), intArrayOf(14, 16),
 )
 
 data class ViewportTransform(
@@ -69,6 +71,9 @@ data class ViewportTransform(
     val scaledW: Float,
     val scaledH: Float,
 ) {
+    fun screenX(nx: Float): Float = offsetX + nx * scaledW
+    fun screenY(ny: Float): Float = offsetY + ny * scaledH
+
     fun toScreen(nx: Float, ny: Float): Offset =
         Offset(offsetX + nx * scaledW, offsetY + ny * scaledH)
 
@@ -99,36 +104,236 @@ fun computeViewportTransform(
     return ViewportTransform(offsetX, offsetY, scaledW, scaledH)
 }
 
+/**
+ * Pre-allocated native Canvas Paints, Paths, and RectFs so draw passes execute in microseconds
+ * with zero per-frame TextMeasurer layouts or object allocations.
+ */
+private class OverlayNativePaints(
+    density: Density,
+    monoTypeface: Typeface,
+    interTypeface: Typeface,
+) {
+    val px1: Float
+    val reticleMarginX: Float
+    val reticleMarginTop: Float
+    val reticleMarginBottom: Float
+    val reticleCornerLen: Float
+    val reticleRadius: Float
+    val reticleDotRadius: Float
+    val padH: Float
+    val padV: Float
+    val pillPadH: Float
+    val pillPadV: Float
+    val badgeRadius: Float
+    val pillRadius: Float
+    val arrowLen: Float
+    val vertexOuterRadius: Float
+    val vertexInnerRadius: Float
+    val lineDotRadius: Float
+    val trajDotRadius: Float
+    val keypointRadius: Float
+    val enrolledChipPadV: Float
+
+    val reticleStrokePaint: Paint
+    val reticleDotPaint: Paint
+    val boxFillPaint: Paint
+    val boxStrokePaint: Paint
+    val bracketStrokePaint: Paint
+    val trajStrokePaint: Paint
+    val kpLinePaint: Paint
+    val kpDotPaint: Paint
+    val solidFillPaint: Paint
+    val pillStrokePaint: Paint
+    val badgeTextPaint: Paint
+    val enrolledTextPaint: Paint
+    val zoneFillPaint: Paint
+    val zoneDashPaint: Paint
+    val zoneTitlePaint: Paint
+    val zoneStatusPaint: Paint
+    val lineGlowPaint: Paint
+    val lineCorePaint: Paint
+    val lineArrowPaint: Paint
+    val lineLabelPaint: Paint
+
+    val reusablePath = Path()
+    val reusableRect = RectF()
+
+    init {
+        with(density) {
+            px1 = 1.dp.toPx()
+            reticleMarginX = 28.dp.toPx()
+            reticleMarginTop = 104.dp.toPx()
+            reticleMarginBottom = 164.dp.toPx()
+            reticleCornerLen = 22.dp.toPx()
+            reticleRadius = 22.dp.toPx()
+            reticleDotRadius = 2.5.dp.toPx()
+            padH = 6.dp.toPx()
+            padV = 3.dp.toPx()
+            pillPadH = 10.dp.toPx()
+            pillPadV = 5.dp.toPx()
+            badgeRadius = 5.dp.toPx()
+            pillRadius = 8.dp.toPx()
+            arrowLen = 22.dp.toPx()
+            vertexOuterRadius = 6.dp.toPx()
+            vertexInnerRadius = 4.dp.toPx()
+            lineDotRadius = 4.5.dp.toPx()
+            trajDotRadius = 4.dp.toPx()
+            keypointRadius = 3.5.dp.toPx()
+            enrolledChipPadV = 2.dp.toPx()
+
+            reticleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.6.dp.toPx()
+                color = Color.White.copy(alpha = 0.45f).toArgb()
+            }
+            reticleDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = VisionCyan.copy(alpha = 0.65f).toArgb()
+            }
+            boxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+            }
+            boxStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2.2.dp.toPx()
+            }
+            bracketStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2.6.dp.toPx()
+                strokeCap = Paint.Cap.ROUND
+            }
+            trajStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2.4.dp.toPx()
+                strokeCap = Paint.Cap.ROUND
+            }
+            kpLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2.dp.toPx()
+                color = VisionCyan.copy(alpha = 0.85f).toArgb()
+            }
+            kpDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = VisionEmerald.toArgb()
+            }
+            solidFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+            }
+            pillStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.dp.toPx()
+            }
+            badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = monoTypeface
+                textSize = 11.sp.toPx()
+                color = 0xFF061018.toInt()
+            }
+            enrolledTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = interTypeface
+                textSize = 9.sp.toPx()
+                color = VisionEmerald.toArgb()
+            }
+            zoneFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = VisionAmber.copy(alpha = 0.24f).toArgb()
+            }
+            zoneDashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2.2.dp.toPx()
+                color = VisionAmber.toArgb()
+                pathEffect = DashPathEffect(floatArrayOf(14f, 10f), 0f)
+            }
+            zoneTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = interTypeface
+                textSize = 12.sp.toPx()
+                color = 0xFFFEF3C7.toInt()
+                textAlign = Paint.Align.CENTER
+            }
+            zoneStatusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = monoTypeface
+                textSize = 11.sp.toPx()
+                color = 0xFFFEF3C7.toInt()
+            }
+            lineGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 7.dp.toPx()
+                strokeCap = Paint.Cap.ROUND
+                color = VisionCyan.copy(alpha = 0.28f).toArgb()
+            }
+            lineCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2.6.dp.toPx()
+                strokeCap = Paint.Cap.ROUND
+                color = VisionCyan.toArgb()
+            }
+            lineArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2.dp.toPx()
+                strokeCap = Paint.Cap.ROUND
+                color = VisionCyan.toArgb()
+            }
+            lineLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = monoTypeface
+                textSize = 11.sp.toPx()
+                color = VisionTextPrimary.toArgb()
+            }
+        }
+    }
+}
+
 @Composable
 fun VisionOverlayCanvas(
-    detections: List<DetectionResult>,
-    sourceWidth: Int,
-    sourceHeight: Int,
+    overlayStateFlow: StateFlow<VisionOverlayState>,
+    staticSourceWidth: Int,
+    staticSourceHeight: Int,
     isFillCenter: Boolean,
     taskMode: VisionTaskMode,
     showTrajectories: Boolean,
     showZoneAndLine: Boolean,
     lineConfig: LineCrossingConfig,
     zoneConfig: ZonePolygonConfig,
-    analytics: AnalyticsSnapshot,
     onDragZoneVertex: ((Int, NormalizedPoint) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val textMeasurer = rememberTextMeasurer()
+    // Kept as a State<VisionOverlayState> object (without `by` delegation) and read ONLY inside
+    // Canvas DrawScope and pointerInput gestures so frame updates trigger Draw-phase invalidation only,
+    // completely bypassing Compose Composition and Layout.
+    val liveOverlayState = overlayStateFlow.collectAsStateWithLifecycle()
+
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val paints = remember(density, context) {
+        val mono = runCatching { ResourcesCompat.getFont(context, R.font.jetbrains_mono) }
+            .getOrNull() ?: Typeface.MONOSPACE
+        val inter = runCatching { ResourcesCompat.getFont(context, R.font.inter) }
+            .getOrNull() ?: Typeface.DEFAULT_BOLD
+        OverlayNativePaints(
+            density = density,
+            monoTypeface = Typeface.create(mono, Typeface.BOLD),
+            interTypeface = Typeface.create(inter, Typeface.BOLD),
+        )
+    }
+
     val latestZone by rememberUpdatedState(zoneConfig)
     val latestOnDrag by rememberUpdatedState(onDragZoneVertex)
+    val latestIsFill by rememberUpdatedState(isFillCenter)
+    val latestStaticW by rememberUpdatedState(staticSourceWidth)
+    val latestStaticH by rememberUpdatedState(staticSourceHeight)
     var activeVertexIndex by remember { mutableIntStateOf(-1) }
 
     val dragModifier = if (showZoneAndLine && onDragZoneVertex != null) {
-        Modifier.pointerInput(sourceWidth, sourceHeight, isFillCenter) {
+        Modifier.pointerInput(Unit) {
             detectDragGestures(
                 onDragStart = { startOffset ->
+                    val live = liveOverlayState.value
+                    val srcW = (if (latestIsFill) live.liveFrameWidth else latestStaticW).coerceAtLeast(1)
+                    val srcH = (if (latestIsFill) live.liveFrameHeight else latestStaticH).coerceAtLeast(1)
                     val tf = computeViewportTransform(
                         size.width.toFloat(),
                         size.height.toFloat(),
-                        sourceWidth,
-                        sourceHeight,
-                        isFillCenter,
+                        srcW,
+                        srcH,
+                        latestIsFill,
                     )
                     var bestIdx = -1
                     var bestDist = 72f
@@ -147,12 +352,15 @@ fun VisionOverlayCanvas(
                 onDrag = { change, _ ->
                     if (activeVertexIndex >= 0) {
                         change.consume()
+                        val live = liveOverlayState.value
+                        val srcW = (if (latestIsFill) live.liveFrameWidth else latestStaticW).coerceAtLeast(1)
+                        val srcH = (if (latestIsFill) live.liveFrameHeight else latestStaticH).coerceAtLeast(1)
                         val tf = computeViewportTransform(
                             size.width.toFloat(),
                             size.height.toFloat(),
-                            sourceWidth,
-                            sourceHeight,
-                            isFillCenter,
+                            srcW,
+                            srcH,
+                            latestIsFill,
                         )
                         latestOnDrag?.invoke(activeVertexIndex, tf.toNormalized(change.position.x, change.position.y))
                     }
@@ -163,181 +371,202 @@ fun VisionOverlayCanvas(
         Modifier
     }
 
+    val emeraldArgb = remember { VisionEmerald.toArgb() }
+    val blueArgb = remember { VisionBlue.toArgb() }
+
     Canvas(modifier = modifier.fillMaxSize().then(dragModifier)) {
+        val overlay = liveOverlayState.value
+        val srcW = (if (isFillCenter) overlay.liveFrameWidth else staticSourceWidth).coerceAtLeast(1)
+        val srcH = (if (isFillCenter) overlay.liveFrameHeight else staticSourceHeight).coerceAtLeast(1)
+
         val tf = computeViewportTransform(
             canvasWidth = size.width,
             canvasHeight = size.height,
-            imageWidth = sourceWidth,
-            imageHeight = sourceHeight,
+            imageWidth = srcW,
+            imageHeight = srcH,
             isFillCenter = isFillCenter,
         )
 
-        drawViewfinderReticles()
+        val canvas = drawContext.canvas.nativeCanvas
+        drawNativeViewfinderReticles(canvas, size.width, size.height, paints)
 
         if (showZoneAndLine || taskMode == VisionTaskMode.LINE_CROSSING) {
-            drawPolygonZone(tf, zoneConfig, analytics, textMeasurer)
-            drawCrossingLine(tf, lineConfig, analytics, textMeasurer)
+            drawNativePolygonZone(canvas, size.width, size.height, tf, zoneConfig, overlay.analytics, paints)
+            drawNativeCrossingLine(canvas, size.width, tf, lineConfig, overlay.analytics, paints)
         }
 
-        for (det in detections) {
-            val baseColor = when {
-                det.isEnrolledFace -> VisionEmerald
-                det.trackId != null -> VisionBlue
-                else -> BOX_PALETTE[det.classId.mod(BOX_PALETTE.size)]
+        val detections = overlay.detections
+        for (i in detections.indices) {
+            val det = detections[i]
+            val baseColorArgb = when {
+                det.isEnrolledFace -> emeraldArgb
+                det.trackId != null -> blueArgb
+                else -> BOX_PALETTE_ARGB[det.classId.mod(BOX_PALETTE_ARGB.size)]
             }
 
             if (showTrajectories && det.trajectory.size >= 2) {
-                drawTrajectoryPath(tf, det.trajectory, baseColor)
+                drawNativeTrajectoryPath(canvas, tf, det.trajectory, baseColorArgb, paints)
             }
 
-            val topLeft = tf.toScreen(det.box.left, det.box.top)
-            val bottomRight = tf.toScreen(det.box.right, det.box.bottom)
-            val boxW = (bottomRight.x - topLeft.x).coerceAtLeast(12f)
-            val boxH = (bottomRight.y - topLeft.y).coerceAtLeast(12f)
+            val left = tf.screenX(det.box.left)
+            val top = tf.screenY(det.box.top)
+            val right = max(left + 12f, tf.screenX(det.box.right))
+            val bottom = max(top + 12f, tf.screenY(det.box.bottom))
 
             if (taskMode == VisionTaskMode.FACE_RECOGNITION) {
-                drawCornerBracketBox(topLeft, Size(boxW, boxH), baseColor)
+                drawNativeCornerBrackets(canvas, left, top, right, bottom, baseColorArgb, paints)
             } else {
-                drawRect(
-                    color = baseColor.copy(alpha = 0.10f),
-                    topLeft = topLeft,
-                    size = Size(boxW, boxH),
-                )
-                drawRect(
-                    color = baseColor,
-                    topLeft = topLeft,
-                    size = Size(boxW, boxH),
-                    style = Stroke(width = 2.2.dp.toPx()),
-                )
+                paints.boxFillPaint.color = withAlpha(baseColorArgb, 26)
+                canvas.drawRect(left, top, right, bottom, paints.boxFillPaint)
+                paints.boxStrokePaint.color = baseColorArgb
+                canvas.drawRect(left, top, right, bottom, paints.boxStrokePaint)
             }
 
             if (det.keypoints.isNotEmpty()) {
-                drawPoseKeypoints(tf, det)
+                drawNativePoseKeypoints(canvas, tf, det, paints)
             }
 
-            drawDetectionLabelBadge(
-                textMeasurer = textMeasurer,
-                topLeft = topLeft,
+            drawNativeDetectionLabelBadge(
+                canvas = canvas,
+                canvasWidth = size.width,
+                boxLeft = left,
+                boxTop = top,
                 det = det,
-                badgeColor = baseColor,
+                badgeColorArgb = baseColorArgb,
+                paints = paints,
             )
         }
     }
 }
 
-private fun DrawScope.drawViewfinderReticles() {
-    val marginX = 28.dp.toPx()
-    val marginTop = 104.dp.toPx()
-    val marginBottom = 164.dp.toPx()
-    val cornerLen = 22.dp.toPx()
-    val strokeW = 1.6.dp.toPx()
-    val color = Color.White.copy(alpha = 0.45f)
+private fun withAlpha(argb: Int, alpha: Int): Int =
+    (argb and 0x00FFFFFF) or ((alpha and 0xFF) shl 24)
 
-    // Top-left
-    drawLine(color, Offset(marginX, marginTop), Offset(marginX + cornerLen, marginTop), strokeW)
-    drawLine(color, Offset(marginX, marginTop), Offset(marginX, marginTop + cornerLen), strokeW)
-    // Top-right
-    drawLine(color, Offset(size.width - marginX, marginTop), Offset(size.width - marginX - cornerLen, marginTop), strokeW)
-    drawLine(color, Offset(size.width - marginX, marginTop), Offset(size.width - marginX, marginTop + cornerLen), strokeW)
-    // Bottom-left
-    val by = (size.height - marginBottom).coerceAtLeast(marginTop + 80f)
-    drawLine(color, Offset(marginX, by), Offset(marginX + cornerLen, by), strokeW)
-    drawLine(color, Offset(marginX, by), Offset(marginX, by - cornerLen), strokeW)
-    // Bottom-right
-    drawLine(color, Offset(size.width - marginX, by), Offset(size.width - marginX - cornerLen, by), strokeW)
-    drawLine(color, Offset(size.width - marginX, by), Offset(size.width - marginX, by - cornerLen), strokeW)
+private fun drawNativeViewfinderReticles(
+    canvas: android.graphics.Canvas,
+    width: Float,
+    height: Float,
+    p: OverlayNativePaints,
+) {
+    val mx = p.reticleMarginX
+    val mt = p.reticleMarginTop
+    val len = p.reticleCornerLen
+    val by = (height - p.reticleMarginBottom).coerceAtLeast(mt + 80f)
+    val paint = p.reticleStrokePaint
+    paint.alpha = 115
 
-    // Center focus reticle
-    val cx = size.width * 0.5f
-    val cy = size.height * 0.48f
-    drawCircle(
-        color = Color.White.copy(alpha = 0.30f),
-        radius = 22.dp.toPx(),
-        center = Offset(cx, cy),
-        style = Stroke(width = 1.2.dp.toPx()),
-    )
-    drawCircle(
-        color = VisionCyan.copy(alpha = 0.65f),
-        radius = 2.5.dp.toPx(),
-        center = Offset(cx, cy),
-    )
+    // Top-left & Top-right
+    canvas.drawLine(mx, mt, mx + len, mt, paint)
+    canvas.drawLine(mx, mt, mx, mt + len, paint)
+    canvas.drawLine(width - mx, mt, width - mx - len, mt, paint)
+    canvas.drawLine(width - mx, mt, width - mx, mt + len, paint)
+    // Bottom-left & Bottom-right
+    canvas.drawLine(mx, by, mx + len, by, paint)
+    canvas.drawLine(mx, by, mx, by - len, paint)
+    canvas.drawLine(width - mx, by, width - mx - len, by, paint)
+    canvas.drawLine(width - mx, by, width - mx, by - len, paint)
+
+    val cx = width * 0.5f
+    val cy = height * 0.48f
+    paint.alpha = 76
+    canvas.drawCircle(cx, cy, p.reticleRadius, paint)
+    canvas.drawCircle(cx, cy, p.reticleDotRadius, p.reticleDotPaint)
 }
 
-private fun DrawScope.drawCornerBracketBox(topLeft: Offset, boxSize: Size, color: Color) {
-    val len = min(boxSize.width, boxSize.height) * 0.22f
-    val strokeW = 2.6.dp.toPx()
-    val x1 = topLeft.x
-    val y1 = topLeft.y
-    val x2 = topLeft.x + boxSize.width
-    val y2 = topLeft.y + boxSize.height
+private fun drawNativeCornerBrackets(
+    canvas: android.graphics.Canvas,
+    x1: Float,
+    y1: Float,
+    x2: Float,
+    y2: Float,
+    colorArgb: Int,
+    p: OverlayNativePaints,
+) {
+    val w = x2 - x1
+    val h = y2 - y1
+    val len = min(w, h) * 0.22f
+    p.boxFillPaint.color = withAlpha(colorArgb, 20)
+    canvas.drawRect(x1, y1, x2, y2, p.boxFillPaint)
 
-    drawRect(color = color.copy(alpha = 0.08f), topLeft = topLeft, size = boxSize)
-    // TL
-    drawLine(color, Offset(x1, y1), Offset(x1 + len, y1), strokeW, StrokeCap.Round)
-    drawLine(color, Offset(x1, y1), Offset(x1, y1 + len), strokeW, StrokeCap.Round)
-    // TR
-    drawLine(color, Offset(x2, y1), Offset(x2 - len, y1), strokeW, StrokeCap.Round)
-    drawLine(color, Offset(x2, y1), Offset(x2, y1 + len), strokeW, StrokeCap.Round)
-    // BL
-    drawLine(color, Offset(x1, y2), Offset(x1 + len, y2), strokeW, StrokeCap.Round)
-    drawLine(color, Offset(x1, y2), Offset(x1, y2 - len), strokeW, StrokeCap.Round)
-    // BR
-    drawLine(color, Offset(x2, y2), Offset(x2 - len, y2), strokeW, StrokeCap.Round)
-    drawLine(color, Offset(x2, y2), Offset(x2, y2 - len), strokeW, StrokeCap.Round)
+    val bp = p.bracketStrokePaint
+    bp.color = colorArgb
+    canvas.drawLine(x1, y1, x1 + len, y1, bp)
+    canvas.drawLine(x1, y1, x1, y1 + len, bp)
+    canvas.drawLine(x2, y1, x2 - len, y1, bp)
+    canvas.drawLine(x2, y1, x2, y1 + len, bp)
+    canvas.drawLine(x1, y2, x1 + len, y2, bp)
+    canvas.drawLine(x1, y2, x1, y2 - len, bp)
+    canvas.drawLine(x2, y2, x2 - len, y2, bp)
+    canvas.drawLine(x2, y2, x2, y2 - len, bp)
 }
 
-private fun DrawScope.drawTrajectoryPath(
+private fun drawNativeTrajectoryPath(
+    canvas: android.graphics.Canvas,
     tf: ViewportTransform,
     trajectory: List<NormalizedPoint>,
-    color: Color,
+    colorArgb: Int,
+    p: OverlayNativePaints,
 ) {
-    val path = Path()
-    trajectory.forEachIndexed { idx, pt ->
-        val p = tf.toScreen(pt.x, pt.y)
-        if (idx == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
+    val path = p.reusablePath
+    path.rewind()
+    var lastX = 0f
+    var lastY = 0f
+    for (idx in trajectory.indices) {
+        val pt = trajectory[idx]
+        val sx = tf.screenX(pt.x)
+        val sy = tf.screenY(pt.y)
+        if (idx == 0) path.moveTo(sx, sy) else path.lineTo(sx, sy)
+        lastX = sx
+        lastY = sy
     }
-    drawPath(
-        path = path,
-        color = color.copy(alpha = 0.85f),
-        style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round),
-    )
-    trajectory.lastOrNull()?.let { last ->
-        drawCircle(color = color, radius = 4.dp.toPx(), center = tf.toScreen(last.x, last.y))
-    }
+    p.trajStrokePaint.color = withAlpha(colorArgb, 217)
+    canvas.drawPath(path, p.trajStrokePaint)
+
+    p.solidFillPaint.color = colorArgb
+    canvas.drawCircle(lastX, lastY, p.trajDotRadius, p.solidFillPaint)
 }
 
-private fun DrawScope.drawPoseKeypoints(tf: ViewportTransform, det: DetectionResult) {
+private fun drawNativePoseKeypoints(
+    canvas: android.graphics.Canvas,
+    tf: ViewportTransform,
+    det: DetectionResult,
+    p: OverlayNativePaints,
+) {
     val kps = det.keypoints
-    for ((a, b) in COCO_SKELETON) {
-        if (a < kps.size && b < kps.size) {
+    val size = kps.size
+    for (pair in COCO_SKELETON) {
+        val a = pair[0]
+        val b = pair[1]
+        if (a < size && b < size) {
             val ka = kps[a]
             val kb = kps[b]
             if (ka.confidence > 0.3f && kb.confidence > 0.3f) {
-                drawLine(
-                    color = VisionCyan.copy(alpha = 0.85f),
-                    start = tf.toScreen(ka.x, ka.y),
-                    end = tf.toScreen(kb.x, kb.y),
-                    strokeWidth = 2.dp.toPx(),
+                canvas.drawLine(
+                    tf.screenX(ka.x),
+                    tf.screenY(ka.y),
+                    tf.screenX(kb.x),
+                    tf.screenY(kb.y),
+                    p.kpLinePaint,
                 )
             }
         }
     }
-    for (kp in kps) {
+    for (i in 0 until size) {
+        val kp = kps[i]
         if (kp.confidence > 0.3f) {
-            drawCircle(
-                color = VisionEmerald,
-                radius = 3.5.dp.toPx(),
-                center = tf.toScreen(kp.x, kp.y),
-            )
+            canvas.drawCircle(tf.screenX(kp.x), tf.screenY(kp.y), p.keypointRadius, p.kpDotPaint)
         }
     }
 }
 
-private fun DrawScope.drawDetectionLabelBadge(
-    textMeasurer: TextMeasurer,
-    topLeft: Offset,
+private fun drawNativeDetectionLabelBadge(
+    canvas: android.graphics.Canvas,
+    canvasWidth: Float,
+    boxLeft: Float,
+    boxTop: Float,
     det: DetectionResult,
-    badgeColor: Color,
+    badgeColorArgb: Int,
+    p: OverlayNativePaints,
 ) {
     val titleText = when {
         det.matchedFaceName != null -> {
@@ -346,233 +575,146 @@ private fun DrawScope.drawDetectionLabelBadge(
         }
         det.trackId != null -> {
             val name = det.label.replaceFirstChar { it.uppercase() }
-            "ID ${det.trackId} • $name [${"%.2f".format(det.confidence)}]"
+            String.format(Locale.US, "ID %d • %s [%.2f]", det.trackId, name, det.confidence)
         }
         else -> {
-            "${det.label} [${"%.2f".format(det.confidence)}]"
+            String.format(Locale.US, "%s [%.2f]", det.label, det.confidence)
         }
     }
 
-    val measured = textMeasurer.measure(
-        text = titleText,
-        style = TextStyle(
-            fontFamily = JetBrainsMonoFontFamily,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 11.sp,
-            color = Color(0xFF061018),
-        ),
-    )
+    val tp = p.badgeTextPaint
+    val fm = tp.fontMetrics
+    val textW = tp.measureText(titleText)
+    val textH = fm.descent - fm.ascent
+    val badgeW = textW + p.padH * 2f
+    val badgeH = textH + p.padV * 2f
+    val bx = boxLeft.coerceIn(4f, (canvasWidth - badgeW - 4f).coerceAtLeast(4f))
+    val by = (boxTop - badgeH - 2f).coerceAtLeast(4f)
 
-    val padH = 6.dp.toPx()
-    val padV = 3.dp.toPx()
-    val badgeW = measured.size.width + padH * 2
-    val badgeH = measured.size.height + padV * 2
-    val bx = topLeft.x.coerceIn(4f, (size.width - badgeW - 4f).coerceAtLeast(4f))
-    val by = (topLeft.y - badgeH - 2f).coerceAtLeast(4f)
-
-    drawRoundRect(
-        color = badgeColor,
-        topLeft = Offset(bx, by),
-        size = Size(badgeW, badgeH),
-        cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx()),
-    )
-    drawText(
-        textLayoutResult = measured,
-        topLeft = Offset(bx + padH, by + padV),
-        color = Color(0xFF061018),
-    )
+    p.solidFillPaint.color = badgeColorArgb
+    p.reusableRect.set(bx, by, bx + badgeW, by + badgeH)
+    canvas.drawRoundRect(p.reusableRect, p.badgeRadius, p.badgeRadius, p.solidFillPaint)
+    canvas.drawText(titleText, bx + p.padH, by + p.padV - fm.ascent, tp)
 
     if (det.isEnrolledFace) {
-        val enrolledMeasured = textMeasurer.measure(
-            text = "ENROLLED",
-            style = TextStyle(
-                fontFamily = InterFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 9.sp,
-                color = VisionEmerald,
-            ),
-        )
-        val ey = (by + badgeH + 3.dp.toPx())
-        drawRoundRect(
-            color = Color(0xBA1E3A34),
-            topLeft = Offset(bx, ey),
-            size = Size(enrolledMeasured.size.width + padH * 1.5f, enrolledMeasured.size.height + 4.dp.toPx()),
-            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
-        )
-        drawText(
-            textLayoutResult = enrolledMeasured,
-            topLeft = Offset(bx + padH * 0.75f, ey + 2.dp.toPx()),
-            color = VisionEmerald,
-        )
+        val ep = p.enrolledTextPaint
+        val efm = ep.fontMetrics
+        val ew = ep.measureText("ENROLLED") + p.padH * 1.5f
+        val eh = (efm.descent - efm.ascent) + p.enrolledChipPadV * 2f
+        val ey = by + badgeH + 3f * p.px1
+        p.solidFillPaint.color = 0xBA1E3A34.toInt()
+        p.reusableRect.set(bx, ey, bx + ew, ey + eh)
+        val r = 4f * p.px1
+        canvas.drawRoundRect(p.reusableRect, r, r, p.solidFillPaint)
+        canvas.drawText("ENROLLED", bx + p.padH * 0.75f, ey + p.enrolledChipPadV - efm.ascent, ep)
     }
 }
 
-private fun DrawScope.drawCrossingLine(
+private fun drawNativeCrossingLine(
+    canvas: android.graphics.Canvas,
+    canvasWidth: Float,
     tf: ViewportTransform,
     lineConfig: LineCrossingConfig,
     analytics: AnalyticsSnapshot,
-    textMeasurer: TextMeasurer,
+    p: OverlayNativePaints,
 ) {
-    val p1 = tf.toScreen(lineConfig.start.x, lineConfig.start.y)
-    val p2 = tf.toScreen(lineConfig.end.x, lineConfig.end.y)
-    val mid = Offset((p1.x + p2.x) * 0.5f, (p1.y + p2.y) * 0.5f)
+    val x1 = tf.screenX(lineConfig.start.x)
+    val y1 = tf.screenY(lineConfig.start.y)
+    val x2 = tf.screenX(lineConfig.end.x)
+    val y2 = tf.screenY(lineConfig.end.y)
+    val midX = (x1 + x2) * 0.5f
+    val midY = (y1 + y2) * 0.5f
 
-    // Glow + crisp line
-    drawLine(
-        color = VisionCyan.copy(alpha = 0.28f),
-        start = p1,
-        end = p2,
-        strokeWidth = 7.dp.toPx(),
-        cap = StrokeCap.Round,
-    )
-    drawLine(
-        color = VisionCyan,
-        start = p1,
-        end = p2,
-        strokeWidth = 2.6.dp.toPx(),
-        cap = StrokeCap.Round,
-    )
-    drawCircle(color = VisionCyan, radius = 4.5.dp.toPx(), center = p1)
-    drawCircle(color = VisionCyan, radius = 4.5.dp.toPx(), center = p2)
+    canvas.drawLine(x1, y1, x2, y2, p.lineGlowPaint)
+    canvas.drawLine(x1, y1, x2, y2, p.lineCorePaint)
+    p.solidFillPaint.color = p.lineCorePaint.color
+    canvas.drawCircle(x1, y1, p.lineDotRadius, p.solidFillPaint)
+    canvas.drawCircle(x2, y2, p.lineDotRadius, p.solidFillPaint)
 
-    // Bidirectional perpendicular arrows
-    val angle = atan2((p2.y - p1.y).toDouble(), (p2.x - p1.x).toDouble())
+    val angle = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
     val perpAngle = angle - Math.PI / 2.0
-    val arrowLen = 22.dp.toPx()
-    val aStart = Offset(
-        mid.x - (cos(perpAngle) * arrowLen).toFloat(),
-        mid.y - (sin(perpAngle) * arrowLen).toFloat(),
-    )
-    val aEnd = Offset(
-        mid.x + (cos(perpAngle) * arrowLen).toFloat(),
-        mid.y + (sin(perpAngle) * arrowLen).toFloat(),
-    )
-    drawLine(VisionCyan, aStart, aEnd, 2.dp.toPx(), StrokeCap.Round)
+    val dx = (cos(perpAngle) * p.arrowLen).toFloat()
+    val dy = (sin(perpAngle) * p.arrowLen).toFloat()
+    canvas.drawLine(midX - dx, midY - dy, midX + dx, midY + dy, p.lineArrowPaint)
 
     val label = "↑ IN: ${analytics.lineCrossIn} | ↓ OUT: ${analytics.lineCrossOut}"
-    val measured = textMeasurer.measure(
-        text = label,
-        style = TextStyle(
-            fontFamily = JetBrainsMonoFontFamily,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 11.sp,
-            color = VisionTextPrimary,
-        ),
-    )
-    val padH = 10.dp.toPx()
-    val padV = 5.dp.toPx()
-    val pillW = measured.size.width + padH * 2
-    val pillH = measured.size.height + padV * 2
-    val pillTopLeft = Offset(
-        (mid.x - pillW * 0.5f).coerceIn(8f, (size.width - pillW - 8f).coerceAtLeast(8f)),
-        (mid.y - arrowLen - pillH - 8.dp.toPx()).coerceAtLeast(8f),
-    )
-    drawRoundRect(
-        color = Color(0xA8475569),
-        topLeft = pillTopLeft,
-        size = Size(pillW, pillH),
-        cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
-    )
-    drawRoundRect(
-        color = VisionCyan.copy(alpha = 0.6f),
-        topLeft = pillTopLeft,
-        size = Size(pillW, pillH),
-        cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
-        style = Stroke(width = 1.dp.toPx()),
-    )
-    drawText(
-        textLayoutResult = measured,
-        topLeft = Offset(pillTopLeft.x + padH, pillTopLeft.y + padV),
-        color = VisionTextPrimary,
-    )
+    val lp = p.lineLabelPaint
+    val fm = lp.fontMetrics
+    val pillW = lp.measureText(label) + p.pillPadH * 2f
+    val pillH = (fm.descent - fm.ascent) + p.pillPadV * 2f
+    val px = (midX - pillW * 0.5f).coerceIn(8f, (canvasWidth - pillW - 8f).coerceAtLeast(8f))
+    val py = (midY - p.arrowLen - pillH - 8f * p.px1).coerceAtLeast(8f)
+
+    p.solidFillPaint.color = 0xA8475569.toInt()
+    p.reusableRect.set(px, py, px + pillW, py + pillH)
+    canvas.drawRoundRect(p.reusableRect, p.pillRadius, p.pillRadius, p.solidFillPaint)
+
+    p.pillStrokePaint.color = withAlpha(p.lineCorePaint.color, 153)
+    canvas.drawRoundRect(p.reusableRect, p.pillRadius, p.pillRadius, p.pillStrokePaint)
+    canvas.drawText(label, px + p.pillPadH, py + p.pillPadV - fm.ascent, lp)
 }
 
-private fun DrawScope.drawPolygonZone(
+private fun drawNativePolygonZone(
+    canvas: android.graphics.Canvas,
+    canvasWidth: Float,
+    canvasHeight: Float,
     tf: ViewportTransform,
     zoneConfig: ZonePolygonConfig,
     analytics: AnalyticsSnapshot,
-    textMeasurer: TextMeasurer,
+    p: OverlayNativePaints,
 ) {
-    if (zoneConfig.vertices.size < 3) return
-    val screenPts = zoneConfig.vertices.map { tf.toScreen(it.x, it.y) }
-    val path = Path().apply {
-        moveTo(screenPts.first().x, screenPts.first().y)
-        for (i in 1 until screenPts.size) {
-            lineTo(screenPts[i].x, screenPts[i].y)
-        }
-        close()
+    val verts = zoneConfig.vertices
+    if (verts.size < 3) return
+
+    val path = p.reusablePath
+    path.rewind()
+    var sumX = 0f
+    var sumY = 0f
+    var maxY = Float.NEGATIVE_INFINITY
+
+    for (i in verts.indices) {
+        val sx = tf.screenX(verts[i].x)
+        val sy = tf.screenY(verts[i].y)
+        if (i == 0) path.moveTo(sx, sy) else path.lineTo(sx, sy)
+        sumX += sx
+        sumY += sy
+        if (sy > maxY) maxY = sy
+    }
+    path.close()
+
+    canvas.drawPath(path, p.zoneFillPaint)
+    canvas.drawPath(path, p.zoneDashPaint)
+
+    for (i in verts.indices) {
+        val sx = tf.screenX(verts[i].x)
+        val sy = tf.screenY(verts[i].y)
+        p.solidFillPaint.color = 0xFF334155.toInt()
+        canvas.drawCircle(sx, sy, p.vertexOuterRadius, p.solidFillPaint)
+        p.solidFillPaint.color = p.zoneDashPaint.color
+        canvas.drawCircle(sx, sy, p.vertexInnerRadius, p.solidFillPaint)
     }
 
-    drawPath(
-        path = path,
-        color = VisionAmber.copy(alpha = 0.24f),
-    )
-    drawPath(
-        path = path,
-        color = VisionAmber,
-        style = Stroke(
-            width = 2.2.dp.toPx(),
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f),
-        ),
-    )
-
-    // Draggable vertex handles
-    for (pt in screenPts) {
-        drawCircle(color = Color(0xFF334155), radius = 6.dp.toPx(), center = pt)
-        drawCircle(color = VisionAmber, radius = 4.dp.toPx(), center = pt)
-    }
-
-    val cx = screenPts.map { it.x }.average().toFloat()
-    val cy = screenPts.map { it.y }.average().toFloat()
-    val maxY = screenPts.maxOf { it.y }
-
-    val zoneTitle = textMeasurer.measure(
-        text = "${zoneConfig.name}\n(${zoneConfig.subtitle})",
-        style = TextStyle(
-            fontFamily = InterFontFamily,
-            fontWeight = FontWeight.Bold,
-            fontSize = 12.sp,
-            color = Color(0xFFFEF3C7),
-        ),
-    )
-    drawText(
-        textLayoutResult = zoneTitle,
-        topLeft = Offset(cx - zoneTitle.size.width * 0.5f, cy - zoneTitle.size.height * 0.5f),
-        color = Color(0xFFFEF3C7),
-    )
+    val cx = sumX / verts.size.toFloat()
+    val cy = sumY / verts.size.toFloat()
+    val ztp = p.zoneTitlePaint
+    val zfm = ztp.fontMetrics
+    val lineH = zfm.descent - zfm.ascent
+    canvas.drawText(zoneConfig.name, cx, cy - lineH * 0.25f, ztp)
+    canvas.drawText("(${zoneConfig.subtitle})", cx, cy + lineH * 0.85f, ztp)
 
     val statusText = "Zone A: ${analytics.zoneOccupancy} inside • Dwell Avg: ${analytics.zoneDwellAvgSec}s"
-    val measured = textMeasurer.measure(
-        text = statusText,
-        style = TextStyle(
-            fontFamily = JetBrainsMonoFontFamily,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 11.sp,
-            color = Color(0xFFFEF3C7),
-        ),
-    )
-    val padH = 10.dp.toPx()
-    val padV = 5.dp.toPx()
-    val pillW = measured.size.width + padH * 2
-    val pillH = measured.size.height + padV * 2
-    val px = (cx - pillW * 0.5f).coerceIn(8f, (size.width - pillW - 8f).coerceAtLeast(8f))
-    val py = (maxY + 8.dp.toPx()).coerceAtMost(size.height - pillH - 8.dp.toPx())
-    drawRoundRect(
-        color = Color(0xA8475569),
-        topLeft = Offset(px, py),
-        size = Size(pillW, pillH),
-        cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
-    )
-    drawRoundRect(
-        color = VisionAmber.copy(alpha = 0.65f),
-        topLeft = Offset(px, py),
-        size = Size(pillW, pillH),
-        cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
-        style = Stroke(width = 1.dp.toPx()),
-    )
-    drawText(
-        textLayoutResult = measured,
-        topLeft = Offset(px + padH, py + padV),
-        color = Color(0xFFFEF3C7),
-    )
+    val zsp = p.zoneStatusPaint
+    val sfm = zsp.fontMetrics
+    val pillW = zsp.measureText(statusText) + p.pillPadH * 2f
+    val pillH = (sfm.descent - sfm.ascent) + p.pillPadV * 2f
+    val px = (cx - pillW * 0.5f).coerceIn(8f, (canvasWidth - pillW - 8f).coerceAtLeast(8f))
+    val py = (maxY + 8f * p.px1).coerceAtMost(canvasHeight - pillH - 8f * p.px1)
+
+    p.solidFillPaint.color = 0xA8475569.toInt()
+    p.reusableRect.set(px, py, px + pillW, py + pillH)
+    canvas.drawRoundRect(p.reusableRect, p.pillRadius, p.pillRadius, p.solidFillPaint)
+
+    p.pillStrokePaint.color = withAlpha(p.zoneDashPaint.color, 166)
+    canvas.drawRoundRect(p.reusableRect, p.pillRadius, p.pillRadius, p.pillStrokePaint)
+    canvas.drawText(statusText, px + p.pillPadH, py + p.pillPadV - sfm.ascent, zsp)
 }

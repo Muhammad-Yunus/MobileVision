@@ -3,12 +3,17 @@ package com.example.ui
 import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.camera.core.ImageProxy
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.camera.CameraFrameProcessor
 import com.example.camera.ImageDecoderUtil
+import com.example.camera.RawCameraFrame
 import com.example.data.ModelRepository
 import com.example.data.SettingsRepository
 import com.example.engine.OnnxEngineManager
+import com.example.engine.PreparedTensorData
+import com.example.engine.TensorPreprocessor
 import com.example.model.AnalyticsSnapshot
 import com.example.model.DetectionResult
 import com.example.model.ExecutionProviderOption
@@ -21,10 +26,12 @@ import com.example.model.NormalizedPoint
 import com.example.model.OnnxModelMetadata
 import com.example.model.RecentModelEntry
 import com.example.model.RuntimeSettings
+import com.example.model.VisionOverlayState
 import com.example.model.VisionTaskMode
 import com.example.model.ZonePolygonConfig
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -57,24 +64,180 @@ data class VisionUiState(
     val showFaceGallerySheet: Boolean = false,
 )
 
+private class PreparedLivePacket(
+    val slotIndex: Int,
+    val prepared: PreparedTensorData,
+    val raw: RawCameraFrame,
+    val uprightWidth: Int,
+    val uprightHeight: Int,
+    val pipelineStartNs: Long,
+)
+
 class VisionViewModel(application: Application) : AndroidViewModel(application) {
 
     private val modelRepository = ModelRepository(application)
     private val settingsRepository = SettingsRepository(application)
     private val engineManager = OnnxEngineManager()
 
-    private val inferenceExecutor = Executors.newSingleThreadExecutor()
+    private val preprocessExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "mv-preprocess").apply { priority = Thread.NORM_PRIORITY + 1 }
+    }
+    private val inferenceExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "mv-ort-infer").apply { priority = Thread.MAX_PRIORITY }
+    }
     private val inferenceDispatcher = inferenceExecutor.asCoroutineDispatcher()
 
     private val _uiState = MutableStateFlow(VisionUiState())
     val uiState: StateFlow<VisionUiState> = _uiState.asStateFlow()
 
+    // Dedicated high-frequency telemetry & overlay flow so per-frame updates NEVER recompose
+    // CameraVisionScreen / AnalyticsScreen sliders, chips, or glass containers.
+    private val _overlayState = MutableStateFlow(VisionOverlayState())
+    val overlayState: StateFlow<VisionOverlayState> = _overlayState.asStateFlow()
+
+    private val pipelineLock = Any()
+    private val freeRawFrames = ArrayDeque<RawCameraFrame>(6).apply {
+        repeat(6) { addLast(RawCameraFrame()) }
+    }
+    private var pendingRawFrame: RawCameraFrame? = null
+    private var readyPacket: PreparedLivePacket? = null
+    private var latestRawForFace: RawCameraFrame? = null
+    private var slotInUseByInference: Int = -1
+    private var preprocessScheduled: Boolean = false
+    private var inferenceScheduled: Boolean = false
+
+    private val frameSequence = AtomicLong(0L)
+
     @Volatile
-    private var latestCameraFrame: Bitmap? = null
+    private var analyticsPreviewEnabled: Boolean = false
     private var lastThumbnailUpdateMs: Long = 0L
 
     val modelsDirectoryPath: String
         get() = modelRepository.modelsDir.absolutePath
+
+    private val preprocessTask = Runnable {
+        while (true) {
+            val raw: RawCameraFrame
+            val slotIndex: Int
+            val meta: OnnxModelMetadata?
+            val stateSnapshot = _uiState.value
+            synchronized(pipelineLock) {
+                val nextRaw = pendingRawFrame
+                pendingRawFrame = null
+                meta = engineManager.getCurrentMetadata()
+                if (nextRaw == null || stateSnapshot.inputSourceMode != InputSourceMode.LIVE_CAMERA || meta == null) {
+                    if (nextRaw != null) freeRawFrames.addLast(nextRaw)
+                    preprocessScheduled = false
+                    return@Runnable
+                }
+                raw = nextRaw
+                slotIndex = (0..2).first { s -> s != slotInUseByInference && s != readyPacket?.slotIndex }
+            }
+
+            val startNs = System.nanoTime()
+            val prepared = runCatching {
+                TensorPreprocessor.prepareFromRawFrame(
+                    frame = raw,
+                    slotIndex = slotIndex,
+                    targetWidth = meta!!.inputWidth,
+                    targetHeight = meta!!.inputHeight,
+                    isNchw = meta!!.isNchw,
+                    isFloatInput = meta!!.isFloatInput,
+                    isFloat16Input = meta!!.isFloat16Input,
+                    bgrOrder = meta!!.bgrOrder,
+                    mean = meta!!.normalizeMean,
+                    std = meta!!.normalizeStd,
+                )
+            }.getOrNull()
+
+            if (prepared == null) {
+                synchronized(pipelineLock) { freeRawFrames.addLast(raw) }
+                continue
+            }
+
+            val packet = PreparedLivePacket(
+                slotIndex = slotIndex,
+                prepared = prepared,
+                raw = raw,
+                uprightWidth = raw.uprightWidth.coerceAtLeast(1),
+                uprightHeight = raw.uprightHeight.coerceAtLeast(1),
+                pipelineStartNs = startNs,
+            )
+
+            synchronized(pipelineLock) {
+                val staleReady = readyPacket
+                readyPacket = packet
+                if (staleReady != null) {
+                    freeRawFrames.addLast(staleReady.raw)
+                }
+                if (!inferenceScheduled) {
+                    inferenceScheduled = true
+                    inferenceExecutor.execute(inferenceTask)
+                }
+            }
+        }
+    }
+
+    private val inferenceTask = Runnable {
+        while (true) {
+            val pkt: PreparedLivePacket
+            synchronized(pipelineLock) {
+                val next = readyPacket
+                readyPacket = null
+                if (next == null) {
+                    inferenceScheduled = false
+                    slotInUseByInference = -1
+                    return@Runnable
+                }
+                pkt = next
+                slotInUseByInference = pkt.slotIndex
+            }
+
+            val state = _uiState.value
+            if (state.inputSourceMode == InputSourceMode.LIVE_CAMERA && engineManager.hasLoadedModel()) {
+                val frameResult = engineManager.runPreparedInference(
+                    prepared = pkt.prepared,
+                    activeTask = state.activeTaskMode,
+                    settings = state.settings,
+                    lineConfig = state.lineConfig,
+                    zoneConfig = state.zoneConfig,
+                    enrolledFaces = state.enrolledFaces,
+                    isLiveStream = true,
+                    pipelineStartNs = pkt.pipelineStartNs,
+                    faceBitmapSupplier = { CameraFrameProcessor.rawFrameToUprightBitmap(pkt.raw) },
+                )
+
+                _overlayState.value = VisionOverlayState(
+                    detections = frameResult.detections,
+                    analytics = frameResult.analytics,
+                    liveFrameWidth = pkt.uprightWidth,
+                    liveFrameHeight = pkt.uprightHeight,
+                    fps = frameResult.fps,
+                    latencyMs = frameResult.latencyMs,
+                    detectionCount = frameResult.detections.size,
+                    topClassification = frameResult.topClassification,
+                )
+
+                if (analyticsPreviewEnabled) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastThumbnailUpdateMs > 650L) {
+                        lastThumbnailUpdateMs = now
+                        CameraFrameProcessor.rawFrameToUprightBitmap(pkt.raw)?.let { bmp ->
+                            val thumb = Bitmap.createScaledBitmap(bmp, 220, 140, true)
+                            if (thumb !== bmp) bmp.recycle()
+                            _uiState.update { it.copy(liveThumbnailBitmap = thumb) }
+                        }
+                    }
+                }
+            }
+
+            synchronized(pipelineLock) {
+                slotInUseByInference = -1
+                latestRawForFace?.let { freeRawFrames.addLast(it) }
+                latestRawForFace = pkt.raw
+            }
+        }
+    }
 
     init {
         initializeEngineAndData()
@@ -112,6 +275,10 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun setAnalyticsPreviewEnabled(enabled: Boolean) {
+        analyticsPreviewEnabled = enabled
+    }
+
     fun clearStatusBanner() {
         _uiState.update { it.copy(statusBannerMessage = null) }
     }
@@ -143,6 +310,13 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
                 detections = emptyList(),
             )
         }
+        _overlayState.update {
+            it.copy(
+                detections = emptyList(),
+                detectionCount = 0,
+                topClassification = null,
+            )
+        }
     }
 
     fun selectStaticImage(uri: Uri) {
@@ -159,6 +333,15 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
                     staticImageWidth = bitmap.width,
                     staticImageHeight = bitmap.height,
                     detections = emptyList(),
+                )
+            }
+            _overlayState.update {
+                it.copy(
+                    detections = emptyList(),
+                    liveFrameWidth = bitmap.width,
+                    liveFrameHeight = bitmap.height,
+                    detectionCount = 0,
+                    topClassification = null,
                 )
             }
             runStaticInferenceInternal(bitmap)
@@ -272,52 +455,54 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun onCameraFrame(bitmap: Bitmap) {
-        val state = _uiState.value
-        if (state.inputSourceMode != InputSourceMode.LIVE_CAMERA) return
+    /**
+     * Non-blocking CameraX frame ingress:
+     * Copies raw plane bytes in < 1ms into a pooled [RawCameraFrame] so CameraX can close
+     * [ImageProxy] immediately, then wakes Stage 1 (Preprocess) -> Stage 2 (ORT Inference).
+     */
+    fun submitCameraFrame(imageProxy: ImageProxy, mirrorHorizontally: Boolean) {
+        if (_uiState.value.inputSourceMode != InputSourceMode.LIVE_CAMERA) return
 
-        latestCameraFrame = bitmap
-        val now = System.currentTimeMillis()
-        if (now - lastThumbnailUpdateMs > 450L) {
-            lastThumbnailUpdateMs = now
-            val thumbCopy = Bitmap.createScaledBitmap(bitmap, 220, 140, true)
-            _uiState.update { it.copy(liveThumbnailBitmap = thumbCopy) }
+        val targetFrame = synchronized(pipelineLock) {
+            freeRawFrames.removeFirstOrNull()
+                ?: pendingRawFrame?.also { pendingRawFrame = null }
+        } ?: return
+
+        val copied = CameraFrameProcessor.copyImageProxyToRawFrame(
+            imageProxy = imageProxy,
+            mirrorHorizontally = mirrorHorizontally,
+            target = targetFrame,
+            sequence = frameSequence.incrementAndGet(),
+        )
+        if (!copied) {
+            synchronized(pipelineLock) { freeRawFrames.addLast(targetFrame) }
+            return
         }
 
         if (!engineManager.hasLoadedModel()) {
-            _uiState.update {
-                it.copy(
-                    liveFrameWidth = bitmap.width,
-                    liveFrameHeight = bitmap.height,
-                )
+            val uw = targetFrame.uprightWidth.coerceAtLeast(1)
+            val uh = targetFrame.uprightHeight.coerceAtLeast(1)
+            synchronized(pipelineLock) {
+                latestRawForFace?.let { freeRawFrames.addLast(it) }
+                latestRawForFace = targetFrame
+            }
+            val cur = _overlayState.value
+            if (cur.liveFrameWidth != uw || cur.liveFrameHeight != uh) {
+                _overlayState.value = cur.copy(liveFrameWidth = uw, liveFrameHeight = uh)
             }
             return
         }
 
-        val frameResult = engineManager.runInference(
-            bitmap = bitmap,
-            activeTask = state.activeTaskMode,
-            settings = state.settings,
-            lineConfig = state.lineConfig,
-            zoneConfig = state.zoneConfig,
-            enrolledFaces = state.enrolledFaces,
-            isLiveStream = true,
-        )
-
-        _uiState.update { current ->
-            current.copy(
-                liveFrameWidth = bitmap.width,
-                liveFrameHeight = bitmap.height,
-                detections = frameResult.detections,
-                analytics = frameResult.analytics,
-                metrics = InferenceMetrics(
-                    fps = frameResult.fps,
-                    latencyMs = frameResult.latencyMs,
-                    detectionCount = frameResult.detections.size,
-                    topClassification = frameResult.topClassification,
-                    providerActive = current.activeModel?.acceleratorLabel ?: current.settings.executionProvider.label,
-                ),
-            )
+        synchronized(pipelineLock) {
+            val stalePending = pendingRawFrame
+            pendingRawFrame = targetFrame
+            if (stalePending != null) {
+                freeRawFrames.addLast(stalePending)
+            }
+            if (!preprocessScheduled) {
+                preprocessScheduled = true
+                preprocessExecutor.execute(preprocessTask)
+            }
         }
     }
 
@@ -352,12 +537,24 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
             isLiveStream = false,
         )
 
+        val staticFps = if (result.latencyMs > 0f) (1000f / result.latencyMs).toInt().coerceAtLeast(1) else 0
+        _overlayState.value = VisionOverlayState(
+            detections = result.detections,
+            analytics = result.analytics,
+            liveFrameWidth = bitmap.width,
+            liveFrameHeight = bitmap.height,
+            fps = staticFps,
+            latencyMs = result.latencyMs,
+            detectionCount = result.detections.size,
+            topClassification = result.topClassification,
+        )
+
         _uiState.update { current ->
             current.copy(
                 detections = result.detections,
                 analytics = result.analytics,
                 metrics = InferenceMetrics(
-                    fps = if (result.latencyMs > 0f) (1000f / result.latencyMs).toInt().coerceAtLeast(1) else 0,
+                    fps = staticFps,
                     latencyMs = result.latencyMs,
                     detectionCount = result.detections.size,
                     topClassification = result.topClassification,
@@ -436,10 +633,22 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
     fun enrollFaceFromCurrentViewport(name: String) {
         viewModelScope.launch(inferenceDispatcher) {
             val state = _uiState.value
+            val overlay = _overlayState.value
             val sourceBitmap = if (state.inputSourceMode == InputSourceMode.STATIC_IMAGE) {
                 state.staticBitmap
             } else {
-                latestCameraFrame
+                val poppedRaw = synchronized(pipelineLock) {
+                    latestRawForFace.also { latestRawForFace = null }
+                }
+                if (poppedRaw != null) {
+                    try {
+                        CameraFrameProcessor.rawFrameToUprightBitmap(poppedRaw)
+                    } finally {
+                        synchronized(pipelineLock) { freeRawFrames.addLast(poppedRaw) }
+                    }
+                } else {
+                    null
+                }
             }
             if (sourceBitmap == null) {
                 _uiState.update {
@@ -447,9 +656,14 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 return@launch
             }
-            val primaryDetection = state.detections.firstOrNull {
+            val activeDetections = if (state.inputSourceMode == InputSourceMode.STATIC_IMAGE) {
+                state.detections
+            } else {
+                overlay.detections
+            }
+            val primaryDetection = activeDetections.firstOrNull {
                 it.label.contains("face", true) || it.label.contains("person", true)
-            } ?: state.detections.firstOrNull()
+            } ?: activeDetections.firstOrNull()
 
             val targetBox = primaryDetection?.box ?: NormalizedBox(0.28f, 0.22f, 0.72f, 0.68f)
             modelRepository.enrollFace(
@@ -524,6 +738,9 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
 
     fun resetAnalyticsAndGeometry() {
         engineManager.resetAnalytics()
+        _overlayState.update {
+            it.copy(analytics = AnalyticsSnapshot())
+        }
         _uiState.update {
             it.copy(
                 lineConfig = LineCrossingConfig(),
@@ -537,6 +754,7 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         engineManager.release()
+        preprocessExecutor.shutdownNow()
         inferenceExecutor.shutdownNow()
     }
 }
