@@ -20,9 +20,14 @@ enum class InputSourceMode {
     STATIC_IMAGE,
 }
 
-enum class ExecutionProviderOption(val label: String) {
-    CPU_XNNPACK("CPU (XNNPACK)"),
-    NNAPI("NNAPI / NPU"),
+enum class ExecutionProviderOption(
+    val label: String,
+    val subtitle: String,
+) {
+    AUTO("Auto (Best EP)", "NNAPI FP16 + XNNPACK fallback"),
+    NNAPI_FP16("NNAPI FP16", "Android NPU / GPU delegate"),
+    XNNPACK("XNNPACK SIMD", "ARM NEON / KleidiAI kernels"),
+    CPU("Standard CPU", "Baseline ORT CPU threads"),
 }
 
 @Serializable
@@ -86,6 +91,7 @@ data class OnnxModelMetadata(
     val inputHeight: Int,
     val isNchw: Boolean,
     val isFloatInput: Boolean,
+    val isFloat16Input: Boolean = false,
     val bgrOrder: Boolean,
     val normalizeMean: FloatArray,
     val normalizeStd: FloatArray,
@@ -197,7 +203,7 @@ data class InferenceMetrics(
     val latencyMs: Float = 0f,
     val detectionCount: Int = 0,
     val topClassification: String? = null,
-    val providerActive: String = "CPU / XNNPACK",
+    val providerActive: String = ExecutionProviderOption.AUTO.label,
 )
 
 @Serializable
@@ -210,7 +216,7 @@ data class FaceEnrollment(
 )
 
 data class RuntimeSettings(
-    val executionProvider: ExecutionProviderOption = ExecutionProviderOption.CPU_XNNPACK,
+    val executionProvider: ExecutionProviderOption = ExecutionProviderOption.AUTO,
     val numThreads: Int = 4,
     val confidenceThreshold: Float = 0.55f,
     val iouThreshold: Float = 0.45f,

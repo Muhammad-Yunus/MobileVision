@@ -237,7 +237,7 @@ fun HomeScreen(
                         )
                         HomeMenuGlassCard(
                             title = "Engine Settings",
-                            subtitle = "${state.settings.executionProvider.label} • ${state.settings.numThreads} Threads",
+                            subtitle = "${state.activeModel?.acceleratorLabel ?: state.settings.executionProvider.label} • ${state.settings.numThreads}T",
                             badgeText = "CONF ${"%.2f".format(state.settings.confidenceThreshold)}",
                             icon = Icons.Rounded.Settings,
                             accentColor = VisionTextSecondary,
@@ -335,7 +335,7 @@ private fun MascotHeroGlassCard(
 
                 Text(
                     text = state.activeModel?.let {
-                        "${it.taskMode.title} • ${state.settings.executionProvider.label}"
+                        "${it.taskMode.title} • ${it.acceleratorLabel}"
                     } ?: "Import an .onnx model or launch CameraX stream to begin.",
                     style = MaterialTheme.typography.bodySmall,
                     color = VisionTextSecondary,

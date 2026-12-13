@@ -1,5 +1,6 @@
 package com.example.engine
 
+import ai.onnxruntime.platform.Fp16Conversions
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -8,6 +9,7 @@ import android.graphics.RectF
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.nio.ShortBuffer
 import kotlin.math.min
 
 data class LetterboxTransform(
@@ -45,6 +47,12 @@ sealed interface PreparedTensorData {
         override val transform: LetterboxTransform,
     ) : PreparedTensorData
 
+    data class HalfTensorData(
+        val buffer: ShortBuffer,
+        val shape: LongArray,
+        override val transform: LetterboxTransform,
+    ) : PreparedTensorData
+
     data class ByteTensorData(
         val buffer: ByteBuffer,
         val shape: LongArray,
@@ -54,12 +62,110 @@ sealed interface PreparedTensorData {
 
 object TensorPreprocessor {
 
+    private val letterboxBgColor = Color.rgb(114, 114, 114)
+
+    private class PreprocessScratch {
+        var bitmap: Bitmap? = null
+        var canvas: Canvas? = null
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        val dstRect = RectF()
+        var pixels: IntArray = IntArray(0)
+        var floatArray: FloatArray = FloatArray(0)
+        var directFloatBuffer: FloatBuffer? = null
+        var shortArray: ShortArray = ShortArray(0)
+        var directShortBuffer: ShortBuffer? = null
+        var byteArray: ByteArray = ByteArray(0)
+        var directByteBuffer: ByteBuffer? = null
+
+        fun obtainBitmap(width: Int, height: Int): Pair<Bitmap, Canvas> {
+            val current = bitmap
+            if (current != null && !current.isRecycled && current.width == width && current.height == height) {
+                val c = canvas ?: Canvas(current).also { canvas = it }
+                return current to c
+            }
+            current?.recycle()
+            val fresh = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val c = Canvas(fresh)
+            bitmap = fresh
+            canvas = c
+            return fresh to c
+        }
+
+        fun obtainPixels(pixelCount: Int): IntArray {
+            if (pixels.size != pixelCount) {
+                pixels = IntArray(pixelCount)
+            }
+            return pixels
+        }
+
+        fun obtainFloatScratch(elementCount: Int): Pair<FloatArray, FloatBuffer> {
+            if (floatArray.size < elementCount) {
+                floatArray = FloatArray(elementCount)
+            }
+            val current = directFloatBuffer
+            val buf = if (current != null && current.capacity() >= elementCount) {
+                current
+            } else {
+                ByteBuffer
+                    .allocateDirect(elementCount * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+                    .also { directFloatBuffer = it }
+            }
+            buf.clear()
+            buf.limit(elementCount)
+            return floatArray to buf
+        }
+
+        fun obtainHalfScratch(elementCount: Int): Pair<ShortArray, ShortBuffer> {
+            if (shortArray.size < elementCount) {
+                shortArray = ShortArray(elementCount)
+            }
+            val current = directShortBuffer
+            val buf = if (current != null && current.capacity() >= elementCount) {
+                current
+            } else {
+                ByteBuffer
+                    .allocateDirect(elementCount * 2)
+                    .order(ByteOrder.nativeOrder())
+                    .asShortBuffer()
+                    .also { directShortBuffer = it }
+            }
+            buf.clear()
+            buf.limit(elementCount)
+            return shortArray to buf
+        }
+
+        fun obtainByteScratch(byteCount: Int): Pair<ByteArray, ByteBuffer> {
+            if (byteArray.size < byteCount) {
+                byteArray = ByteArray(byteCount)
+            }
+            val current = directByteBuffer
+            val buf = if (current != null && current.capacity() >= byteCount) {
+                current
+            } else {
+                ByteBuffer
+                    .allocateDirect(byteCount)
+                    .order(ByteOrder.nativeOrder())
+                    .also { directByteBuffer = it }
+            }
+            buf.clear()
+            buf.limit(byteCount)
+            return byteArray to buf
+        }
+    }
+
+    private val threadScratch = object : ThreadLocal<PreprocessScratch>() {
+        override fun initialValue(): PreprocessScratch = PreprocessScratch()
+    }
+
     fun prepare(
         bitmap: Bitmap,
         targetWidth: Int,
         targetHeight: Int,
         isNchw: Boolean,
         isFloatInput: Boolean,
+        isFloat16Input: Boolean = false,
         bgrOrder: Boolean,
         mean: FloatArray,
         std: FloatArray,
@@ -72,21 +178,15 @@ object TensorPreprocessor {
         val padX = (targetWidth - scaledW) * 0.5f
         val padY = (targetHeight - scaledH) * 0.5f
 
-        val letterboxed = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(letterboxed)
-        canvas.drawColor(Color.rgb(114, 114, 114))
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-        canvas.drawBitmap(
-            bitmap,
-            null,
-            RectF(padX, padY, padX + scaledW, padY + scaledH),
-            paint,
-        )
+        val scratch = threadScratch.get()!!
+        val (letterboxed, canvas) = scratch.obtainBitmap(targetWidth, targetHeight)
+        canvas.drawColor(letterboxBgColor)
+        scratch.dstRect.set(padX, padY, padX + scaledW, padY + scaledH)
+        canvas.drawBitmap(bitmap, null, scratch.dstRect, scratch.paint)
 
         val pixelCount = targetWidth * targetHeight
-        val pixels = IntArray(pixelCount)
+        val pixels = scratch.obtainPixels(pixelCount)
         letterboxed.getPixels(pixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
-        letterboxed.recycle()
 
         val transform = LetterboxTransform(
             sourceWidth = srcW,
@@ -104,97 +204,124 @@ object TensorPreprocessor {
             longArrayOf(1L, targetHeight.toLong(), targetWidth.toLong(), 3L)
         }
 
-        if (!isFloatInput) {
-            val byteBuf = ByteBuffer.allocateDirect(pixelCount * 3).order(ByteOrder.nativeOrder())
+        val totalElements = pixelCount * 3
+
+        if (!isFloatInput && !isFloat16Input) {
+            val (byteArr, byteBuf) = scratch.obtainByteScratch(totalElements)
             if (isNchw) {
-                var idx = 0
-                while (idx < pixelCount) {
-                    val px = pixels[idx]
-                    val c0 = if (bgrOrder) (px and 0xFF) else ((px shr 16) and 0xFF)
-                    byteBuf.put(idx, c0.toByte())
-                    idx++
-                }
-                idx = 0
-                while (idx < pixelCount) {
-                    val px = pixels[idx]
-                    val c1 = (px shr 8) and 0xFF
-                    byteBuf.put(pixelCount + idx, c1.toByte())
-                    idx++
-                }
-                idx = 0
-                while (idx < pixelCount) {
-                    val px = pixels[idx]
-                    val c2 = if (bgrOrder) ((px shr 16) and 0xFF) else (px and 0xFF)
-                    byteBuf.put(pixelCount * 2 + idx, c2.toByte())
-                    idx++
-                }
-            } else {
-                for (px in pixels) {
-                    val r = (px shr 16) and 0xFF
-                    val g = (px shr 8) and 0xFF
-                    val b = px and 0xFF
+                val gOffset = pixelCount
+                val bOffset = pixelCount * 2
+                for (i in 0 until pixelCount) {
+                    val px = pixels[i]
+                    val r = ((px shr 16) and 0xFF).toByte()
+                    val g = ((px shr 8) and 0xFF).toByte()
+                    val b = (px and 0xFF).toByte()
                     if (bgrOrder) {
-                        byteBuf.put(b.toByte())
-                        byteBuf.put(g.toByte())
-                        byteBuf.put(r.toByte())
+                        byteArr[i] = b
+                        byteArr[gOffset + i] = g
+                        byteArr[bOffset + i] = r
                     } else {
-                        byteBuf.put(r.toByte())
-                        byteBuf.put(g.toByte())
-                        byteBuf.put(b.toByte())
+                        byteArr[i] = r
+                        byteArr[gOffset + i] = g
+                        byteArr[bOffset + i] = b
                     }
                 }
-                byteBuf.rewind()
+            } else {
+                var outIdx = 0
+                for (i in 0 until pixelCount) {
+                    val px = pixels[i]
+                    val r = ((px shr 16) and 0xFF).toByte()
+                    val g = ((px shr 8) and 0xFF).toByte()
+                    val b = (px and 0xFF).toByte()
+                    if (bgrOrder) {
+                        byteArr[outIdx++] = b
+                        byteArr[outIdx++] = g
+                        byteArr[outIdx++] = r
+                    } else {
+                        byteArr[outIdx++] = r
+                        byteArr[outIdx++] = g
+                        byteArr[outIdx++] = b
+                    }
+                }
             }
+            byteBuf.put(byteArr, 0, totalElements)
+            byteBuf.rewind()
             return PreparedTensorData.ByteTensorData(byteBuf, shape, transform)
         }
 
-        val floatBuf = ByteBuffer
-            .allocateDirect(pixelCount * 3 * 4)
-            .order(ByteOrder.nativeOrder())
-            .asFloatBuffer()
+        val (floatArr, floatBuf) = scratch.obtainFloatScratch(totalElements)
 
         val m0 = mean.getOrElse(0) { 0f }
         val m1 = mean.getOrElse(1) { 0f }
         val m2 = mean.getOrElse(2) { 0f }
-        val s0 = std.getOrElse(0) { 255f }.let { if (it == 0f) 1f else it }
-        val s1 = std.getOrElse(1) { 255f }.let { if (it == 0f) 1f else it }
-        val s2 = std.getOrElse(2) { 255f }.let { if (it == 0f) 1f else it }
+        val invS0 = 1f / std.getOrElse(0) { 255f }.let { if (it == 0f) 1f else it }
+        val invS1 = 1f / std.getOrElse(1) { 255f }.let { if (it == 0f) 1f else it }
+        val invS2 = 1f / std.getOrElse(2) { 255f }.let { if (it == 0f) 1f else it }
+        val bias0 = m0 * invS0
+        val bias1 = m1 * invS1
+        val bias2 = m2 * invS2
 
         if (isNchw) {
             val gOffset = pixelCount
             val bOffset = pixelCount * 2
-            for (i in 0 until pixelCount) {
-                val px = pixels[i]
-                val r = ((px shr 16) and 0xFF).toFloat()
-                val g = ((px shr 8) and 0xFF).toFloat()
-                val b = (px and 0xFF).toFloat()
-                if (bgrOrder) {
-                    floatBuf.put(i, (b - m0) / s0)
-                    floatBuf.put(gOffset + i, (g - m1) / s1)
-                    floatBuf.put(bOffset + i, (r - m2) / s2)
-                } else {
-                    floatBuf.put(i, (r - m0) / s0)
-                    floatBuf.put(gOffset + i, (g - m1) / s1)
-                    floatBuf.put(bOffset + i, (b - m2) / s2)
+            if (bgrOrder) {
+                for (i in 0 until pixelCount) {
+                    val px = pixels[i]
+                    val r = ((px shr 16) and 0xFF).toFloat()
+                    val g = ((px shr 8) and 0xFF).toFloat()
+                    val b = (px and 0xFF).toFloat()
+                    floatArr[i] = b * invS0 - bias0
+                    floatArr[gOffset + i] = g * invS1 - bias1
+                    floatArr[bOffset + i] = r * invS2 - bias2
+                }
+            } else {
+                for (i in 0 until pixelCount) {
+                    val px = pixels[i]
+                    val r = ((px shr 16) and 0xFF).toFloat()
+                    val g = ((px shr 8) and 0xFF).toFloat()
+                    val b = (px and 0xFF).toFloat()
+                    floatArr[i] = r * invS0 - bias0
+                    floatArr[gOffset + i] = g * invS1 - bias1
+                    floatArr[bOffset + i] = b * invS2 - bias2
                 }
             }
         } else {
-            for (i in 0 until pixelCount) {
-                val px = pixels[i]
-                val r = ((px shr 16) and 0xFF).toFloat()
-                val g = ((px shr 8) and 0xFF).toFloat()
-                val b = (px and 0xFF).toFloat()
-                if (bgrOrder) {
-                    floatBuf.put((b - m0) / s0)
-                    floatBuf.put((g - m1) / s1)
-                    floatBuf.put((r - m2) / s2)
-                } else {
-                    floatBuf.put((r - m0) / s0)
-                    floatBuf.put((g - m1) / s1)
-                    floatBuf.put((b - m2) / s2)
+            var outIdx = 0
+            if (bgrOrder) {
+                for (i in 0 until pixelCount) {
+                    val px = pixels[i]
+                    val r = ((px shr 16) and 0xFF).toFloat()
+                    val g = ((px shr 8) and 0xFF).toFloat()
+                    val b = (px and 0xFF).toFloat()
+                    floatArr[outIdx++] = b * invS0 - bias0
+                    floatArr[outIdx++] = g * invS1 - bias1
+                    floatArr[outIdx++] = r * invS2 - bias2
+                }
+            } else {
+                for (i in 0 until pixelCount) {
+                    val px = pixels[i]
+                    val r = ((px shr 16) and 0xFF).toFloat()
+                    val g = ((px shr 8) and 0xFF).toFloat()
+                    val b = (px and 0xFF).toFloat()
+                    floatArr[outIdx++] = r * invS0 - bias0
+                    floatArr[outIdx++] = g * invS1 - bias1
+                    floatArr[outIdx++] = b * invS2 - bias2
                 }
             }
         }
+
+        if (isFloat16Input) {
+            val (shortArr, shortBuf) = scratch.obtainHalfScratch(totalElements)
+            for (i in 0 until totalElements) {
+                shortArr[i] = Fp16Conversions.floatToFp16(floatArr[i])
+            }
+            shortBuf.put(shortArr, 0, totalElements)
+            shortBuf.rewind()
+            return PreparedTensorData.HalfTensorData(shortBuf, shape, transform)
+        }
+
+        // Single bulk JNI copy into direct native memory instead of 1.2M per-channel put() calls
+        floatBuf.put(floatArr, 0, totalElements)
         floatBuf.rewind()
         return PreparedTensorData.FloatTensorData(floatBuf, shape, transform)
     }

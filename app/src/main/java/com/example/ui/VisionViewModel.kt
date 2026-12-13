@@ -51,6 +51,7 @@ data class VisionUiState(
     val zoneConfig: ZonePolygonConfig = ZonePolygonConfig(),
     val enrolledFaces: List<FaceEnrollment> = emptyList(),
     val settings: RuntimeSettings = RuntimeSettings(),
+    val availableProviders: List<String> = emptyList(),
     val isModelLoading: Boolean = false,
     val statusBannerMessage: String? = null,
     val showFaceGallerySheet: Boolean = false,
@@ -86,9 +87,12 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
             val recent = modelRepository.syncBundledAssetModels()
             val faces = modelRepository.getEnrolledFaces()
 
+            val availableProviders = engineManager.getAvailableProvidersSummary()
+
             _uiState.update {
                 it.copy(
                     settings = savedSettings,
+                    availableProviders = availableProviders,
                     recentModels = recent,
                     enrolledFaces = faces,
                     metrics = it.metrics.copy(providerActive = savedSettings.executionProvider.label),
@@ -251,7 +255,7 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
                     recentModels = modelRepository.getRecentModels(),
                     metrics = it.metrics.copy(providerActive = meta.acceleratorLabel),
                     isModelLoading = false,
-                    statusBannerMessage = "Loaded ${meta.fileName} (${meta.inputTensorShapeText})",
+                    statusBannerMessage = "Loaded ${meta.fileName} (${meta.inputTensorShapeText}) • ${meta.acceleratorLabel}",
                 )
             }
             val currentStatic = _uiState.value.staticBitmap

@@ -109,51 +109,93 @@ fun SettingsScreen(
 
                 item {
                     SettingsCard {
-                        Text(
-                            text = "Inference Accelerator",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = VisionTextPrimary,
-                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            ExecutionProviderOption.entries.forEach { option ->
-                                val selected = state.settings.executionProvider == option
-                                IosGlassSurface(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(46.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .clickable { onExecutionProviderChange(option) }
-                                        .testTag("provider_${option.name.lowercase()}"),
-                                    shape = RoundedCornerShape(12.dp),
-                                    baseAlpha = if (selected) 0.25f else 0.12f,
-                                    tintColor = if (selected) VisionSkyButton else null,
-                                    accentBorderColor = if (selected) VisionCyan else null,
-                                    elevation = if (selected) 6.dp else 2.dp,
+                            Text(
+                                text = "Inference Accelerator",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = VisionTextPrimary,
+                            )
+                            Text(
+                                text = state.activeModel?.acceleratorLabel ?: state.metrics.providerActive,
+                                style = MonoMetricStyle,
+                                color = VisionCyan,
+                            )
+                        }
+
+                        if (state.availableProviders.isNotEmpty()) {
+                            Text(
+                                text = "Available Runtime EPs: ${state.availableProviders.joinToString(" • ")}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VisionTextSecondary,
+                            )
+                        }
+
+                        val epRows = ExecutionProviderOption.entries.chunked(2)
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            epRows.forEach { rowOptions ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Box(
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = option.label,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = if (selected) VisionTextPrimary else VisionTextSecondary,
-                                        )
+                                    rowOptions.forEach { option ->
+                                        val selected = state.settings.executionProvider == option
+                                        IosGlassSurface(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(62.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .clickable { onExecutionProviderChange(option) }
+                                                .testTag("provider_${option.name.lowercase()}"),
+                                            shape = RoundedCornerShape(12.dp),
+                                            baseAlpha = if (selected) 0.26f else 0.12f,
+                                            tintColor = if (selected) VisionSkyButton else null,
+                                            accentBorderColor = if (selected) VisionCyan else null,
+                                            elevation = if (selected) 6.dp else 2.dp,
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                verticalArrangement = Arrangement.Center,
+                                                horizontalAlignment = Alignment.Start,
+                                            ) {
+                                                Text(
+                                                    text = option.label,
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = if (selected) VisionTextPrimary else VisionTextSecondary,
+                                                    maxLines = 1,
+                                                )
+                                                Spacer(modifier = Modifier.height(2.dp))
+                                                Text(
+                                                    text = option.subtitle,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (selected) VisionCyan else VisionTextSecondary.copy(alpha = 0.78f),
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "ONNX Runtime 1.24.3 • Spin-lock off • Pre-allocated zero-copy tensor buffers",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = VisionEmerald,
+                        )
+
+                        Spacer(modifier = Modifier.height(4.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = "Intra-Op CPU Threads",
+                                text = "Intra-Op / XNNPACK Threads",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = VisionTextPrimary,
                             )

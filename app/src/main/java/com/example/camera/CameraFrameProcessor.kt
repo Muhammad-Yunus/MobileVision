@@ -7,6 +7,30 @@ import java.nio.ByteBuffer
 
 object CameraFrameProcessor {
 
+    private class FrameScratch {
+        var tightBytes: ByteArray = ByteArray(0)
+        var rowScratch: ByteArray = ByteArray(0)
+        val matrix = Matrix()
+
+        fun obtainTightBytes(size: Int): ByteArray {
+            if (tightBytes.size < size) {
+                tightBytes = ByteArray(size)
+            }
+            return tightBytes
+        }
+
+        fun obtainRowScratch(size: Int): ByteArray {
+            if (rowScratch.size < size) {
+                rowScratch = ByteArray(size)
+            }
+            return rowScratch
+        }
+    }
+
+    private val frameScratch = object : ThreadLocal<FrameScratch>() {
+        override fun initialValue(): FrameScratch = FrameScratch()
+    }
+
     /**
      * Converts a CameraX RGBA_8888 ImageProxy into an upright ARGB_8888 Bitmap matching the
      * PreviewView orientation (including horizontal mirroring for the front-facing camera).
@@ -30,9 +54,11 @@ object CameraFrameProcessor {
                 it.copyPixelsFromBuffer(buffer)
             }
         } else {
-            // Copy row-by-row safely without assuming trailing padding bytes exist after the last row
-            val tightBytes = ByteArray(width * height * 4)
-            val rowScratch = ByteArray(rowStride)
+            // Reuse scratch arrays across frames & copy row-by-row safely without assuming trailing padding
+            val scratch = frameScratch.get()!!
+            val tightLen = width * height * 4
+            val tightBytes = scratch.obtainTightBytes(tightLen)
+            val rowScratch = scratch.obtainRowScratch(rowStride)
             val totalRemaining = buffer.remaining()
             var dstOffset = 0
             for (y in 0 until height) {
@@ -60,7 +86,7 @@ object CameraFrameProcessor {
                 }
             }
             Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
-                it.copyPixelsFromBuffer(ByteBuffer.wrap(tightBytes))
+                it.copyPixelsFromBuffer(ByteBuffer.wrap(tightBytes, 0, tightLen))
             }
         }
 
@@ -69,7 +95,8 @@ object CameraFrameProcessor {
             return rawBitmap
         }
 
-        val matrix = Matrix()
+        val matrix = frameScratch.get()!!.matrix
+        matrix.reset()
         if (rotation != 0) {
             matrix.postRotate(rotation.toFloat())
         }

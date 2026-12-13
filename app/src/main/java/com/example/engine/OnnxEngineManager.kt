@@ -3,9 +3,12 @@ package com.example.engine
 import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtProvider
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
+import ai.onnxruntime.providers.NNAPIFlags
 import android.graphics.Bitmap
+import android.os.Build
 import com.example.model.AnalyticsSnapshot
 import com.example.model.DetectionResult
 import com.example.model.ExecutionProviderOption
@@ -18,6 +21,7 @@ import com.example.model.TensorSpec
 import com.example.model.VisionTaskMode
 import com.example.model.ZonePolygonConfig
 import java.io.File
+import java.util.EnumSet
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -45,6 +49,18 @@ class OnnxEngineManager {
 
     fun hasLoadedModel(): Boolean = sessionLock.read { activeSession != null && activeMetadata != null }
 
+    fun getAvailableProvidersSummary(): List<String> = runCatching {
+        OrtEnvironment.getAvailableProviders().map { provider ->
+            when (provider) {
+                OrtProvider.NNAPI -> "NNAPI"
+                OrtProvider.XNNPACK -> "XNNPACK"
+                OrtProvider.QNN -> "QNN"
+                OrtProvider.CPU -> "CPU"
+                else -> provider.name
+            }
+        }
+    }.getOrDefault(listOf("CPU"))
+
     fun resetAnalytics() {
         tracker.resetAnalytics()
     }
@@ -61,22 +77,10 @@ class OnnxEngineManager {
         }
 
         return runCatching {
-            val options = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(settings.numThreads.coerceIn(1, 8))
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            }
-
-            var acceleratorLabel = "CPU (XNNPACK)"
-            if (settings.executionProvider == ExecutionProviderOption.NNAPI) {
-                try {
-                    options.addNnapi()
-                    acceleratorLabel = "NNAPI / CPU Accelerated"
-                } catch (_: Throwable) {
-                    acceleratorLabel = "CPU (NNAPI Fallback)"
-                }
-            }
-
-            val newSession = env.createSession(modelFile.absolutePath, options)
+            val (newSession, acceleratorLabel) = createAcceleratedSession(
+                modelPath = modelFile.absolutePath,
+                settings = settings,
+            )
 
             try {
                 val inputSpecs = newSession.inputInfo.mapNotNull { (name, nodeInfo) ->
@@ -113,6 +117,7 @@ class OnnxEngineManager {
                 val embeddedLabels = parseEmbeddedNames(customMeta["names"])
                 val embeddedTask = customMeta["task"]
 
+                val isFloat16Input = primaryInput.dataType == OnnxJavaType.FLOAT16.name
                 val isFloatInput = primaryInput.dataType == OnnxJavaType.FLOAT.name
                 val precisionLabel = manifest?.precision ?: detectPrecisionFromOutputs(modelFile.name, primaryInput, outputSpecs)
                 val taskMode = resolveTaskMode(manifest?.task ?: embeddedTask, modelFile.name, outputSpecs)
@@ -159,6 +164,7 @@ class OnnxEngineManager {
                     inputHeight = inputHeight,
                     isNchw = isNchw,
                     isFloatInput = isFloatInput,
+                    isFloat16Input = isFloat16Input,
                     bgrOrder = manifest?.bgrOrder ?: false,
                     normalizeMean = normMean,
                     normalizeStd = normStd,
@@ -186,6 +192,154 @@ class OnnxEngineManager {
             } catch (t: Throwable) {
                 newSession.close()
                 throw t
+            }
+        }
+    }
+
+    /**
+     * Creates an [OrtSession] configured with real hardware/SIMD execution providers and safe
+     * cascading fallbacks (in case a vendor NNAPI HAL rejects specific graph operators at session
+     * creation time).
+     */
+    private fun createAcceleratedSession(
+        modelPath: String,
+        settings: RuntimeSettings,
+    ): Pair<OrtSession, String> {
+        val threads = settings.numThreads.coerceIn(1, 8)
+        val available = runCatching { OrtEnvironment.getAvailableProviders() }.getOrNull().orEmpty()
+        val hasNnapi = OrtProvider.NNAPI in available && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
+        val hasFp16Nnapi = hasNnapi && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        val hasXnnpack = OrtProvider.XNNPACK in available
+        val hasQnn = OrtProvider.QNN in available
+
+        data class EpAttempt(
+            val label: String,
+            val useXnnpackThreadTuning: Boolean,
+            val configure: (OrtSession.SessionOptions) -> Unit,
+        )
+
+        val attempts = buildList {
+            when (settings.executionProvider) {
+                ExecutionProviderOption.AUTO -> {
+                    if (hasQnn) {
+                        add(
+                            EpAttempt("QNN HTP + XNNPACK (${threads}T)", useXnnpackThreadTuning = hasXnnpack) { opts ->
+                                opts.addQnn(mapOf("backend_path" to "libQnnHtp.so", "htp_performance_mode" to "burst"))
+                                if (hasXnnpack) opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                            }
+                        )
+                    }
+                    if (hasFp16Nnapi && hasXnnpack) {
+                        add(
+                            EpAttempt("NNAPI FP16 + XNNPACK (${threads}T)", useXnnpackThreadTuning = true) { opts ->
+                                opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+                                opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                            }
+                        )
+                    }
+                    if (hasFp16Nnapi) {
+                        add(
+                            EpAttempt("NNAPI FP16 (NPU/GPU)", useXnnpackThreadTuning = false) { opts ->
+                                opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+                            }
+                        )
+                    }
+                    if (hasXnnpack) {
+                        add(
+                            EpAttempt("XNNPACK (${threads}T SIMD)", useXnnpackThreadTuning = true) { opts ->
+                                opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                            }
+                        )
+                    }
+                    add(EpAttempt("Standard CPU (${threads}T)", useXnnpackThreadTuning = false) {})
+                }
+
+                ExecutionProviderOption.NNAPI_FP16 -> {
+                    if (hasFp16Nnapi && hasXnnpack) {
+                        add(
+                            EpAttempt("NNAPI FP16 + XNNPACK (${threads}T)", useXnnpackThreadTuning = true) { opts ->
+                                opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+                                opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                            }
+                        )
+                    }
+                    if (hasFp16Nnapi) {
+                        add(
+                            EpAttempt("NNAPI FP16 (NPU/GPU)", useXnnpackThreadTuning = false) { opts ->
+                                opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+                            }
+                        )
+                    }
+                    if (hasNnapi) {
+                        add(
+                            EpAttempt("NNAPI (NPU/GPU)", useXnnpackThreadTuning = false) { opts ->
+                                opts.addNnapi()
+                            }
+                        )
+                    }
+                    if (hasXnnpack) {
+                        add(
+                            EpAttempt("XNNPACK (NNAPI Fallback)", useXnnpackThreadTuning = true) { opts ->
+                                opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                            }
+                        )
+                    }
+                    add(EpAttempt("CPU (NNAPI Fallback)", useXnnpackThreadTuning = false) {})
+                }
+
+                ExecutionProviderOption.XNNPACK -> {
+                    if (hasXnnpack) {
+                        add(
+                            EpAttempt("XNNPACK (${threads}T SIMD)", useXnnpackThreadTuning = true) { opts ->
+                                opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                            }
+                        )
+                    }
+                    add(EpAttempt("Standard CPU (${threads}T)", useXnnpackThreadTuning = false) {})
+                }
+
+                ExecutionProviderOption.CPU -> {
+                    add(EpAttempt("Standard CPU (${threads}T)", useXnnpackThreadTuning = false) {})
+                }
+            }
+        }
+
+        var lastError: Throwable? = null
+        for (attempt in attempts) {
+            val result = runCatching {
+                buildBaseSessionOptions(
+                    threads = threads,
+                    useXnnpackThreadPool = attempt.useXnnpackThreadTuning,
+                ).use { options ->
+                    attempt.configure(options)
+                    env.createSession(modelPath, options) to attempt.label
+                }
+            }
+            if (result.isSuccess) {
+                return result.getOrThrow()
+            }
+            lastError = result.exceptionOrNull()
+        }
+        throw lastError ?: IllegalStateException("Unable to initialize ONNX Runtime session.")
+    }
+
+    private fun buildBaseSessionOptions(
+        threads: Int,
+        useXnnpackThreadPool: Boolean,
+    ): OrtSession.SessionOptions {
+        return OrtSession.SessionOptions().apply {
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+            setInterOpNumThreads(1)
+            setMemoryPatternOptimization(true)
+            setCPUArenaAllocator(true)
+            addConfigEntry("session.set_denormal_as_zero", "1")
+            if (useXnnpackThreadPool) {
+                // Prevent thread-pool contention & thermal spin-lock overhead when XNNPACK owns compute threads
+                addConfigEntry("session.intra_op.allow_spinning", "0")
+                setIntraOpNumThreads(1)
+            } else {
+                setIntraOpNumThreads(threads)
             }
         }
     }
@@ -220,6 +374,7 @@ class OnnxEngineManager {
                     targetHeight = meta.inputHeight,
                     isNchw = meta.isNchw,
                     isFloatInput = meta.isFloatInput,
+                    isFloat16Input = meta.isFloat16Input,
                     bgrOrder = meta.bgrOrder,
                     mean = meta.normalizeMean,
                     std = meta.normalizeStd,
@@ -228,6 +383,8 @@ class OnnxEngineManager {
                 val inputTensor = when (prepared) {
                     is PreparedTensorData.FloatTensorData ->
                         OnnxTensor.createTensor(env, prepared.buffer, prepared.shape)
+                    is PreparedTensorData.HalfTensorData ->
+                        OnnxTensor.createTensor(env, prepared.buffer, prepared.shape, OnnxJavaType.FLOAT16)
                     is PreparedTensorData.ByteTensorData ->
                         OnnxTensor.createTensor(env, prepared.buffer, prepared.shape, OnnxJavaType.UINT8)
                 }

@@ -7,13 +7,13 @@
     <img src="https://img.shields.io/badge/Kotlin-2.4-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white" alt="Kotlin" />
     <img src="https://img.shields.io/badge/Jetpack%20Compose-M3-4285F4?style=for-the-badge&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
     <img src="https://img.shields.io/badge/CameraX-1.5.0-34D399?style=for-the-badge&logo=android&logoColor=white" alt="CameraX" />
-    <img src="https://img.shields.io/badge/ONNX%20Runtime-1.20.0-005CED?style=for-the-badge&logo=onnx&logoColor=white" alt="ONNX Runtime" />
+    <img src="https://img.shields.io/badge/ONNX%20Runtime-1.24.3-005CED?style=for-the-badge&logo=onnx&logoColor=white" alt="ONNX Runtime" />
   </p>
   <p>
     <img src="https://img.shields.io/badge/Min%20SDK-24%20(Android%207.0)-64748B?style=flat-square" alt="Min SDK 24" />
     <img src="https://img.shields.io/badge/Target%20SDK-36-64748B?style=flat-square" alt="Target SDK 36" />
     <img src="https://img.shields.io/badge/Inference-100%25%20On--Device-10B981?style=flat-square" alt="Offline Inference" />
-    <img src="https://img.shields.io/badge/Accelerator-CPU%20%7C%20XNNPACK%20%7C%20NNAPI-38BDF8?style=flat-square" alt="Accelerators" />
+    <img src="https://img.shields.io/badge/Accelerator-NNAPI%20FP16%20%7C%20XNNPACK%20%7C%20QNN-38BDF8?style=flat-square" alt="Accelerators" />
   </p>
 </div>
 
@@ -24,10 +24,12 @@
 **Mobile Vision** executes local computer vision pipelines directly on Android hardware without cloud round-trips. Load any compatible `.onnx` model alongside optional `.json` manifests or `.txt` label lists, hot-swap models at runtime without restarting the camera session, and visualize bounding boxes, keypoints, object trajectories, face embeddings, crossing counters, and dwell-time zones in real time.
 
 ### Highlights
+- **Hardware-Accelerated ONNX Inference** — Powered by **ONNX Runtime Mobile `1.24.3`** with `Auto (Best EP)`, **Android NNAPI (`NNAPIFlags.USE_FP16`)** for NPU/GPU delegation, **XNNPACK** (ARM NEON / KleidiAI SIMD) with `session.intra_op.allow_spinning = 0` spin-lock elimination, optional **Qualcomm QNN HTP** auto-detection, and cascading session fallbacks.
+- **Zero-Allocation Tensor Pipeline** — Reuses `ThreadLocal` letterbox `Bitmap`, pixel arrays, and native direct `FloatBuffer`/`ByteBuffer` with precomputed affine normalization and single bulk JNI transfers (`~5 MB/frame` GC pressure eliminated).
 - **Real-Time CameraX Pipeline** — Lifecycle-aware `ProcessCameraProvider` with drop-oldest `STRATEGY_KEEP_ONLY_LATEST` backpressure and automatic rotation/front-mirror alignment.
 - **Static Image Inference** — Zero-permission Android Photo Picker (`PickVisualMedia`) with EXIF orientation decoding through the exact same ONNX pipeline.
-- **Dynamic ONNX Loader & Runtime Hot-Swap** — SAF document import (`OpenDocument`), local storage & asset discovery, automatic input/output tensor shape introspection, and thread-safe session swapping.
-- **Multi-Task Output Decoders** — Supports YOLOv5/v8/v11, NMS-exported `[1, N, 6]`, SSD/UltraFace multi-tensor, COCO 17-keypoint Pose, Image Classification softmax, and Face Recognition L2-normalized cosine matching.
+- **Dynamic ONNX Loader & Runtime Hot-Swap** — SAF document import (`OpenDocument`), embedded Ultralytics `names`/`task` metadata extraction, automatic input/output tensor shape & `FLOAT16` output introspection, and thread-safe session swapping.
+- **Multi-Task Output Decoders** — Supports YOLOv5/v8/v11, NMS-exported `[1, N, 6]`/`[1, N, 7]`, SSD/UltraFace multi-tensor, COCO 17-keypoint Pose, Image Classification softmax, and Face Recognition L2-normalized cosine matching.
 - **Spatial Analytics & Tracking** — IoU + centroid multi-object tracking with motion trails, directed `IN`/`OUT` line crossing, and interactive draggable `Zone A` polygon occupancy + dwell-time calculation.
 
 ---
@@ -137,10 +139,10 @@ flowchart LR
         GAL["Photo Picker (PickVisualMedia)<br/>+ ExifInterface Decoder"]
     end
 
-    subgraph Engine["2. Local ONNX Engine (Dedicated Executor)"]
-        PREP["TensorPreprocessor<br/>Letterbox + NCHW/NHWC"]
-        ORT["OnnxEngineManager<br/>OrtSession (CPU / XNNPACK / NNAPI)<br/>Atomic Hot-Swap Lock"]
-        DEC["TaskOutputDecoders<br/>YOLO / SSD / Pose / Cls / Face"]
+    subgraph Engine["2. High-Performance Local ONNX Engine (Dedicated Executor)"]
+        PREP["TensorPreprocessor<br/>Reusable Buffers + Bulk Native Copy"]
+        ORT["OnnxEngineManager (ORT 1.24.3)<br/>NNAPI FP16 + XNNPACK SIMD / QNN<br/>Spin-Lock Off • Atomic Hot-Swap Lock"]
+        DEC["TaskOutputDecoders<br/>YOLO / NMS / SSD / Pose / Cls / Face"]
         TRK["VisionTrackerAndAnalytics<br/>IoU Tracker • Line Cross • Zone Dwell"]
     end
 
@@ -164,10 +166,12 @@ flowchart LR
     VM --> CANVAS
 ```
 
-### Key Architectural Guarantees
-1. **Backpressure Safety** — `CameraFrameProcessor` drops stale camera frames whenever the inference executor is still busy, preventing frame queue buildup and OOM pressure.
-2. **Crash-Free Model Hot-Swap** — `OnnxEngineManager` synchronizes session close/recreate against inference ticks so switching between `.onnx` models during an active CameraX stream never touches a disposed native `OrtSession`.
-3. **Accurate Coordinate Un-Mapping** — `TensorPreprocessor` computes letterbox pad/scale factors and `VisionOverlayCanvas` maps normalized detections back into `FillCenter` (CameraX) or `Fit` (Static Image) viewport coordinates.
+### Hardware Acceleration & Performance Engineering
+1. **Tiered Hardware Acceleration (`OnnxEngineManager`)** — `Auto (Best EP)` probes `OrtEnvironment.getAvailableProviders()` at runtime and configures `OrtSession.SessionOptions` in priority order: Qualcomm `QNN HTP` (when available on-device) → `NNAPI (NNAPIFlags.USE_FP16)` + `XNNPACK` hybrid fallback for unsupported ops → `XNNPACK` SIMD (`intra_op_num_threads`) → `Standard CPU`. If an OEM NNAPI HAL rejects a graph op during `createSession()`, the loader automatically cascades to `XNNPACK` without crashing.
+2. **Thread Contention & Thermal Elimination** — When `XNNPACK` owns compute threads, ONNX Runtime configures `session.intra_op.allow_spinning = "0"`, `setIntraOpNumThreads(1)`, `setInterOpNumThreads(1)`, `ExecutionMode.SEQUENTIAL`, `setMemoryPatternOptimization(true)`, and `session.set_denormal_as_zero = "1"`, preventing ORT/XNNPACK thread-pool contention and CPU thermal throttling.
+3. **Zero-Allocation Frame Preprocessing** — `CameraFrameProcessor` and `TensorPreprocessor` reuse `ThreadLocal` scratch `Bitmap`, `IntArray`, `ByteArray`, and native direct `FloatBuffer`/`ByteBuffer` instances, replacing 1.2M per-channel JNI `Buffer.put()` calls per `640x640` frame with precomputed affine normalization + one bulk native `FloatBuffer.put()` copy.
+4. **Backpressure & Hot-Swap Safety** — `CameraFrameProcessor` drops stale camera frames whenever inference is busy (`STRATEGY_KEEP_ONLY_LATEST`), and `OnnxEngineManager` guards session swaps with a read/write lock.
+5. **Accurate Coordinate Un-Mapping** — `TensorPreprocessor` computes letterbox pad/scale factors and `VisionOverlayCanvas` maps normalized detections back into `FillCenter` (CameraX) or `Fit` (Static Image) viewport coordinates.
 
 ---
 
@@ -179,7 +183,7 @@ flowchart LR
 | **UI Framework** | Jetpack Compose + Material 3 | BOM `2024.09.00` | Declarative frosted slate-glass UI & custom `Canvas` |
 | **Navigation** | Navigation Compose + Kotlin Serialization | `2.8.9` / `1.8.1` | Type-safe `@Serializable` 5-tab routing |
 | **Camera** | AndroidX CameraX (`core`, `camera2`, `lifecycle`, `view`) | `1.5.0` | Lifecycle-bound preview & `ImageAnalysis` frame stream |
-| **ML Inference** | ONNX Runtime Android (`onnxruntime-android`) | `1.20.0` | On-device `.onnx` execution (CPU, XNNPACK, NNAPI) |
+| **ML Inference** | ONNX Runtime Android (`onnxruntime-android`) | `1.24.3` | On-device `.onnx` execution (`NNAPI FP16`, `XNNPACK SIMD`, `QNN`, `CPU`) |
 | **Image Loading** | Coil Compose | `2.7.0` | Local enrolled face avatar rendering |
 | **Persistence** | Jetpack DataStore Preferences + File Storage | `1.1.7` | Runtime settings, recent models, manifests & face embeddings |
 | **Concurrency** | Kotlin Coroutines & `StateFlow` | `1.10.2` | Lifecycle-aware state & async I/O |

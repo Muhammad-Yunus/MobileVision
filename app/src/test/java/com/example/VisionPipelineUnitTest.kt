@@ -1,13 +1,16 @@
 package com.example
 
+import com.example.data.SettingsRepository
 import com.example.engine.LetterboxTransform
 import com.example.engine.TaskOutputDecoders
 import com.example.engine.VisionTrackerAndAnalytics
 import com.example.model.DetectionResult
+import com.example.model.ExecutionProviderOption
 import com.example.model.LineCrossingConfig
 import com.example.model.NormalizedBox
 import com.example.model.NormalizedPoint
 import com.example.model.OnnxModelMetadata
+import com.example.model.RuntimeSettings
 import com.example.model.VisionTaskMode
 import com.example.model.ZonePolygonConfig
 import org.junit.Assert.assertEquals
@@ -223,5 +226,69 @@ class VisionPipelineUnitTest {
         assertEquals(1, out.detections.size)
         assertEquals("class_0", out.detections.first().label)
         assertTrue(out.detections.first().confidence > 0.90f)
+    }
+
+    @Test
+    fun executionProviderSettings_defaultsToAutoAndMigratesLegacyValues() {
+        assertEquals(ExecutionProviderOption.AUTO, RuntimeSettings().executionProvider)
+        assertEquals(ExecutionProviderOption.AUTO, SettingsRepository.parseExecutionProvider(null))
+        assertEquals(ExecutionProviderOption.XNNPACK, SettingsRepository.parseExecutionProvider("CPU_XNNPACK"))
+        assertEquals(ExecutionProviderOption.NNAPI_FP16, SettingsRepository.parseExecutionProvider("NNAPI"))
+        assertEquals(ExecutionProviderOption.CPU, SettingsRepository.parseExecutionProvider("CPU"))
+        assertEquals(ExecutionProviderOption.AUTO, SettingsRepository.parseExecutionProvider("UNKNOWN_LEGACY"))
+    }
+
+    @Test
+    fun yolo11Coco80Class_decodesStandardUltralyticsOutput() {
+        val numAnchors = 100
+        val channels = 84 // 4 bbox + 80 COCO classes
+        val data = FloatArray(channels * numAnchors)
+        val a = 15
+        data[0 * numAnchors + a] = 320f
+        data[1 * numAnchors + a] = 240f
+        data[2 * numAnchors + a] = 160f
+        data[3 * numAnchors + a] = 120f
+        // Class 64 = "mouse" in COCO
+        data[(4 + 64) * numAnchors + a] = 0.87f
+
+        val meta = OnnxModelMetadata(
+            id = "yolo11n_coco",
+            fileName = "yolo11n_coco.onnx",
+            filePath = "/tmp/yolo11n_coco.onnx",
+            precisionLabel = "FP32",
+            taskMode = VisionTaskMode.OBJECT_DETECTION,
+            inputTensorName = "images",
+            inputTensorShapeText = "1x3x640x640 NCHW",
+            inputWidth = 640,
+            inputHeight = 640,
+            isNchw = true,
+            isFloatInput = true,
+            bgrOrder = false,
+            normalizeMean = floatArrayOf(0f, 0f, 0f),
+            normalizeStd = floatArrayOf(255f, 255f, 255f),
+            decoderHint = "auto",
+            acceleratorLabel = "XNNPACK (4T SIMD)",
+            manifestValid = true,
+            manifestStatusText = "ONNX Metadata (80 classes)",
+            labels = emptyList(), // Verify 80-class COCO fallback works even if labels list is empty
+            fileSizeBytes = 10_000L,
+            inputSpecs = emptyList(),
+            outputSpecs = emptyList(),
+            summarySubtext = "Object Detection, 80 classes",
+        )
+        val tf = LetterboxTransform(640, 640, 640, 640, 1f, 0f, 0f)
+        val out = TaskOutputDecoders.decode(
+            tensors = listOf(TaskOutputDecoders.RawTensor("output0", longArrayOf(1L, 84L, numAnchors.toLong()), data)),
+            metadata = meta,
+            activeTask = VisionTaskMode.OBJECT_DETECTION,
+            transform = tf,
+            confThreshold = 0.50f,
+            iouThreshold = 0.45f,
+            enrolledFaces = emptyList(),
+        )
+        assertEquals(1, out.detections.size)
+        assertEquals("mouse", out.detections.first().label)
+        assertEquals(64, out.detections.first().classId)
+        assertEquals(0.87f, out.detections.first().confidence, 0.001f)
     }
 }

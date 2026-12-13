@@ -29,14 +29,8 @@ class SettingsRepository(private val context: Context) {
     }
 
     val settingsFlow: Flow<RuntimeSettings> = context.visionSettingsDataStore.data.map { prefs ->
-        val provider = runCatching {
-            ExecutionProviderOption.valueOf(
-                prefs[Keys.EXECUTION_PROVIDER] ?: ExecutionProviderOption.CPU_XNNPACK.name
-            )
-        }.getOrDefault(ExecutionProviderOption.CPU_XNNPACK)
-
         RuntimeSettings(
-            executionProvider = provider,
+            executionProvider = parseExecutionProvider(prefs[Keys.EXECUTION_PROVIDER]),
             numThreads = prefs[Keys.NUM_THREADS] ?: 4,
             confidenceThreshold = prefs[Keys.CONFIDENCE_THRESHOLD] ?: 0.55f,
             iouThreshold = prefs[Keys.IOU_THRESHOLD] ?: 0.45f,
@@ -54,11 +48,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun updateSettings(transform: (RuntimeSettings) -> RuntimeSettings) {
         context.visionSettingsDataStore.edit { prefs ->
             val current = RuntimeSettings(
-                executionProvider = runCatching {
-                    ExecutionProviderOption.valueOf(
-                        prefs[Keys.EXECUTION_PROVIDER] ?: ExecutionProviderOption.CPU_XNNPACK.name
-                    )
-                }.getOrDefault(ExecutionProviderOption.CPU_XNNPACK),
+                executionProvider = parseExecutionProvider(prefs[Keys.EXECUTION_PROVIDER]),
                 numThreads = prefs[Keys.NUM_THREADS] ?: 4,
                 confidenceThreshold = prefs[Keys.CONFIDENCE_THRESHOLD] ?: 0.55f,
                 iouThreshold = prefs[Keys.IOU_THRESHOLD] ?: 0.45f,
@@ -82,6 +72,16 @@ class SettingsRepository(private val context: Context) {
     suspend fun saveLastModelPath(path: String) {
         context.visionSettingsDataStore.edit { prefs ->
             prefs[Keys.LAST_MODEL_PATH] = path
+        }
+    }
+
+    companion object {
+        fun parseExecutionProvider(raw: String?): ExecutionProviderOption = when (raw) {
+            null -> ExecutionProviderOption.AUTO
+            "CPU_XNNPACK" -> ExecutionProviderOption.XNNPACK
+            "NNAPI" -> ExecutionProviderOption.NNAPI_FP16
+            else -> runCatching { ExecutionProviderOption.valueOf(raw) }
+                .getOrDefault(ExecutionProviderOption.AUTO)
         }
     }
 }
