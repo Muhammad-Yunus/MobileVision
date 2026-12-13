@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">Mobile Vision</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_models">Models</string>
+    <string name="nav_camera">Camera</string>
+    <string name="nav_analytics">Analytics</string>
+    <string name="nav_settings">Settings</string>
+    <string name="title_models_screen">Model &amp; Input Source</string>
+    <string name="subtitle_models_screen">Dynamic ONNX Engine • On-Device CV</string>
+    <string name="label_active_model">ACTIVE MODEL:</string>
+    <string name="badge_manifest_valid">ONNX Manifest Valid</string>
+    <string name="badge_manifest_warning">Manifest Missing (Auto)</string>
+    <string name="badge_no_model">No ONNX Model Loaded</string>
+    <string name="action_hot_swap">Hot-Swap Model</string>
+    <string name="section_input_source">CHOOSE INPUT SOURCE</string>
+    <string name="source_live_camera">Live Camera Stream</string>
+    <string name="source_live_camera_sub">Real-Time CameraX</string>
+    <string name="source_gallery_image">Choose Image from Gallery</string>
+    <string name="source_gallery_image_sub">Static Mode</string>
+    <string name="section_recent_models">RECENT MODELS (ONNX)</string>
+    <string name="status_live">LIVE</string>
+    <string name="status_static">STATIC</string>
+    <string name="camera_permission_title">Camera Access Required</string>
+    <string name="camera_permission_desc">Mobile Vision needs camera permission to run real-time local ONNX inference via CameraX.</string>
+    <string name="camera_permission_grant">Grant Camera Permission</string>
+</resources>

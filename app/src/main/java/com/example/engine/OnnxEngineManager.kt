@@ -1,0 +1,344 @@
+package com.example.engine
+
+import ai.onnxruntime.OnnxJavaType
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
+import android.graphics.Bitmap
+import com.example.model.AnalyticsSnapshot
+import com.example.model.DetectionResult
+import com.example.model.ExecutionProviderOption
+import com.example.model.FaceEnrollment
+import com.example.model.LineCrossingConfig
+import com.example.model.ModelManifest
+import com.example.model.OnnxModelMetadata
+import com.example.model.RuntimeSettings
+import com.example.model.TensorSpec
+import com.example.model.VisionTaskMode
+import com.example.model.ZonePolygonConfig
+import java.io.File
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
+
+data class InferenceFrameResult(
+    val detections: List<DetectionResult>,
+    val analytics: AnalyticsSnapshot,
+    val latencyMs: Float,
+    val fps: Int,
+    val topClassification: String? = null,
+    val errorMessage: String? = null,
+)
+
+class OnnxEngineManager {
+
+    private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
+    private val sessionLock = ReentrantReadWriteLock()
+    private var activeSession: OrtSession? = null
+    private var activeMetadata: OnnxModelMetadata? = null
+
+    private val tracker = VisionTrackerAndAnalytics()
+    private val frameTimestampsMs = ArrayDeque<Long>()
+
+    fun getCurrentMetadata(): OnnxModelMetadata? = sessionLock.read { activeMetadata }
+
+    fun hasLoadedModel(): Boolean = sessionLock.read { activeSession != null && activeMetadata != null }
+
+    fun resetAnalytics() {
+        tracker.resetAnalytics()
+    }
+
+    fun hotSwapModel(
+        modelId: String,
+        modelFile: File,
+        manifest: ModelManifest?,
+        labelsFromTxt: List<String>,
+        settings: RuntimeSettings,
+    ): Result<OnnxModelMetadata> {
+        if (!modelFile.exists() || modelFile.length() == 0L) {
+            return Result.failure(IllegalArgumentException("ONNX file missing or empty: ${modelFile.name}"))
+        }
+
+        return runCatching {
+            val options = OrtSession.SessionOptions().apply {
+                setIntraOpNumThreads(settings.numThreads.coerceIn(1, 8))
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            }
+
+            var acceleratorLabel = "CPU (XNNPACK)"
+            if (settings.executionProvider == ExecutionProviderOption.NNAPI) {
+                try {
+                    options.addNnapi()
+                    acceleratorLabel = "NNAPI / CPU Accelerated"
+                } catch (_: Throwable) {
+                    acceleratorLabel = "CPU (NNAPI Fallback)"
+                }
+            }
+
+            val newSession = env.createSession(modelFile.absolutePath, options)
+
+            try {
+                val inputSpecs = newSession.inputInfo.mapNotNull { (name, nodeInfo) ->
+                    val ti = nodeInfo.info as? TensorInfo ?: return@mapNotNull null
+                    TensorSpec(name = name, shape = ti.shape, dataType = ti.type.name)
+                }
+                val outputSpecs = newSession.outputInfo.mapNotNull { (name, nodeInfo) ->
+                    val ti = nodeInfo.info as? TensorInfo ?: return@mapNotNull null
+                    TensorSpec(name = name, shape = ti.shape, dataType = ti.type.name)
+                }
+
+                val primaryInput = inputSpecs.firstOrNull()
+                    ?: throw IllegalStateException("Model exposes no tensor inputs.")
+                if (outputSpecs.isEmpty()) {
+                    throw IllegalStateException("Model exposes no tensor outputs.")
+                }
+
+                val shape = primaryInput.shape
+                val isNchw = when {
+                    manifest?.layout?.equals("NHWC", ignoreCase = true) == true -> false
+                    manifest?.layout?.equals("NCHW", ignoreCase = true) == true -> true
+                    shape.size == 4 && (shape[1] == 3L || shape[1] == 1L) -> true
+                    shape.size == 4 && (shape[3] == 3L || shape[3] == 1L) -> false
+                    else -> true
+                }
+
+                val rawH = if (shape.size == 4) (if (isNchw) shape[2] else shape[1]) else 640L
+                val rawW = if (shape.size == 4) (if (isNchw) shape[3] else shape[2]) else 640L
+
+                val inputWidth = (manifest?.inputWidth ?: rawW.toInt().takeIf { it in 32..2048 } ?: 640)
+                val inputHeight = (manifest?.inputHeight ?: rawH.toInt().takeIf { it in 32..2048 } ?: 640)
+
+                val isFloatInput = primaryInput.dataType == OnnxJavaType.FLOAT.name
+                val precisionLabel = manifest?.precision ?: detectPrecisionFromOutputs(modelFile.name, primaryInput, outputSpecs)
+                val taskMode = resolveTaskMode(manifest?.task, modelFile.name, outputSpecs)
+                val labels = when {
+                    manifest != null && manifest.labels.isNotEmpty() -> manifest.labels
+                    labelsFromTxt.isNotEmpty() -> labelsFromTxt
+                    else -> emptyList()
+                }
+
+                val manifestValid = manifest != null
+                val manifestStatusText = if (manifestValid) {
+                    "ONNX Manifest Valid"
+                } else {
+                    "Auto-Inspected (No Manifest)"
+                }
+
+                val layoutTag = if (isNchw) "NCHW" else "NHWC"
+                val shapeText = if (shape.size == 4) {
+                    if (isNchw) "1x3x${inputHeight}x$inputWidth $layoutTag" else "1x${inputHeight}x${inputWidth}x3 $layoutTag"
+                } else {
+                    "${primaryInput.formattedShape()} $layoutTag"
+                }
+
+                val normMean = manifest?.normalizeMean?.takeIf { it.size == 3 }?.toFloatArray()
+                    ?: floatArrayOf(0f, 0f, 0f)
+                val normStd = manifest?.normalizeStd?.takeIf { it.size == 3 }?.toFloatArray()
+                    ?: floatArrayOf(255f, 255f, 255f)
+
+                val classCountText = if (labels.isNotEmpty()) "${labels.size} classes" else "${outputSpecs.size} output(s)"
+                val metadata = OnnxModelMetadata(
+                    id = modelId,
+                    fileName = modelFile.name,
+                    filePath = modelFile.absolutePath,
+                    precisionLabel = precisionLabel,
+                    taskMode = taskMode,
+                    inputTensorName = primaryInput.name,
+                    inputTensorShapeText = shapeText,
+                    inputWidth = inputWidth,
+                    inputHeight = inputHeight,
+                    isNchw = isNchw,
+                    isFloatInput = isFloatInput,
+                    bgrOrder = manifest?.bgrOrder ?: false,
+                    normalizeMean = normMean,
+                    normalizeStd = normStd,
+                    decoderHint = manifest?.decoder ?: "auto",
+                    acceleratorLabel = acceleratorLabel,
+                    manifestValid = manifestValid,
+                    manifestStatusText = manifestStatusText,
+                    labels = labels,
+                    fileSizeBytes = modelFile.length(),
+                    inputSpecs = inputSpecs,
+                    outputSpecs = outputSpecs,
+                    summarySubtext = "${taskMode.title}, $classCountText",
+                )
+
+                val previousSession: OrtSession?
+                sessionLock.write {
+                    previousSession = activeSession
+                    activeSession = newSession
+                    activeMetadata = metadata
+                    tracker.resetAnalytics()
+                    frameTimestampsMs.clear()
+                }
+                previousSession?.close()
+                metadata
+            } catch (t: Throwable) {
+                newSession.close()
+                throw t
+            }
+        }
+    }
+
+    fun runInference(
+        bitmap: Bitmap,
+        activeTask: VisionTaskMode,
+        settings: RuntimeSettings,
+        lineConfig: LineCrossingConfig,
+        zoneConfig: ZonePolygonConfig,
+        enrolledFaces: List<FaceEnrollment>,
+        isLiveStream: Boolean,
+    ): InferenceFrameResult {
+        return sessionLock.read {
+            val session = activeSession
+            val meta = activeMetadata
+            if (session == null || meta == null) {
+                return@read InferenceFrameResult(
+                    detections = emptyList(),
+                    analytics = AnalyticsSnapshot(),
+                    latencyMs = 0f,
+                    fps = 0,
+                    errorMessage = "No ONNX model loaded. Load a .onnx file in Models tab.",
+                )
+            }
+
+            try {
+                val startNs = System.nanoTime()
+                val prepared = TensorPreprocessor.prepare(
+                    bitmap = bitmap,
+                    targetWidth = meta.inputWidth,
+                    targetHeight = meta.inputHeight,
+                    isNchw = meta.isNchw,
+                    isFloatInput = meta.isFloatInput,
+                    bgrOrder = meta.bgrOrder,
+                    mean = meta.normalizeMean,
+                    std = meta.normalizeStd,
+                )
+
+                val inputTensor = when (prepared) {
+                    is PreparedTensorData.FloatTensorData ->
+                        OnnxTensor.createTensor(env, prepared.buffer, prepared.shape)
+                    is PreparedTensorData.ByteTensorData ->
+                        OnnxTensor.createTensor(env, prepared.buffer, prepared.shape, OnnxJavaType.UINT8)
+                }
+
+                val decoded = inputTensor.use { tensor ->
+                    session.run(mapOf(meta.inputTensorName to tensor)).use { ortResult ->
+                        val rawTensors = TaskOutputDecoders.extractTensors(ortResult)
+                        TaskOutputDecoders.decode(
+                            tensors = rawTensors,
+                            metadata = meta,
+                            activeTask = activeTask,
+                            transform = prepared.transform,
+                            confThreshold = settings.confidenceThreshold,
+                            iouThreshold = settings.iouThreshold,
+                            enrolledFaces = enrolledFaces,
+                        )
+                    }
+                }
+
+                // If in Face Recognition mode and detections don't yet have embeddings, compute crop signatures & match
+                val faceEnriched = if (activeTask == VisionTaskMode.FACE_RECOGNITION) {
+                    decoded.detections.map { det ->
+                        if (det.embedding != null) {
+                            det
+                        } else {
+                            val sig = TensorPreprocessor.extractAppearanceSignature(bitmap, det.box)
+                            val match = TaskOutputDecoders.matchEmbedding(sig, enrolledFaces, minSimilarity = 0.72f)
+                            det.copy(
+                                matchedFaceName = match?.first,
+                                matchedFaceScore = match?.second,
+                                isEnrolledFace = match != null,
+                                embedding = sig,
+                            )
+                        }
+                    }
+                } else {
+                    decoded.detections
+                }
+
+                val useTracking = isLiveStream && (
+                    activeTask == VisionTaskMode.TRACKING ||
+                        activeTask == VisionTaskMode.LINE_CROSSING ||
+                        activeTask == VisionTaskMode.FACE_RECOGNITION
+                    )
+                val nowMs = System.currentTimeMillis()
+                val (trackedDetections, analytics) = tracker.processFrame(
+                    rawDetections = faceEnriched,
+                    lineConfig = lineConfig,
+                    zoneConfig = zoneConfig,
+                    nowMs = nowMs,
+                    enableTracking = useTracking,
+                )
+
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000f
+                val fps = recordFrameAndGetFps(nowMs)
+
+                InferenceFrameResult(
+                    detections = trackedDetections,
+                    analytics = analytics,
+                    latencyMs = elapsedMs,
+                    fps = fps,
+                    topClassification = decoded.topClassification,
+                    errorMessage = null,
+                )
+            } catch (t: Throwable) {
+                InferenceFrameResult(
+                    detections = emptyList(),
+                    analytics = AnalyticsSnapshot(),
+                    latencyMs = 0f,
+                    fps = 0,
+                    errorMessage = "Inference error: ${t.message ?: t.javaClass.simpleName}",
+                )
+            }
+        }
+    }
+
+    fun release() {
+        sessionLock.write {
+            activeSession?.close()
+            activeSession = null
+            activeMetadata = null
+        }
+    }
+
+    private fun recordFrameAndGetFps(nowMs: Long): Int {
+        frameTimestampsMs.addLast(nowMs)
+        while (frameTimestampsMs.isNotEmpty() && nowMs - frameTimestampsMs.first() > 1000L) {
+            frameTimestampsMs.removeFirst()
+        }
+        return frameTimestampsMs.size
+    }
+
+    private fun detectPrecisionFromOutputs(
+        fileName: String,
+        input: TensorSpec,
+        outputs: List<TensorSpec>,
+    ): String {
+        val lower = fileName.lowercase()
+        return when {
+            lower.contains("int8") || input.dataType == OnnxJavaType.UINT8.name -> "INT8"
+            lower.contains("fp16") || outputs.any { it.dataType == "FLOAT16" } -> "FP16"
+            else -> "FP32"
+        }
+    }
+
+    private fun resolveTaskMode(
+        manifestTask: String?,
+        fileName: String,
+        outputs: List<TensorSpec>,
+    ): VisionTaskMode {
+        val hint = (manifestTask ?: fileName).lowercase()
+        return when {
+            hint.contains("pose") -> VisionTaskMode.POSE_ESTIMATION
+            hint.contains("face") || hint.contains("arcface") -> VisionTaskMode.FACE_RECOGNITION
+            hint.contains("track") -> VisionTaskMode.TRACKING
+            hint.contains("cls") || hint.contains("mobilenet") || hint.contains("classify") ->
+                VisionTaskMode.CLASSIFICATION
+            outputs.size == 1 && outputs[0].shape.size == 2 && outputs[0].shape[1] > 10L ->
+                VisionTaskMode.CLASSIFICATION
+            else -> VisionTaskMode.OBJECT_DETECTION
+        }
+    }
+}

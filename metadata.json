@@ -1,0 +1,6 @@
+{
+  "name": "Mobile Vision",
+  "description": "Local real-time and static-image computer vision engine powered by CameraX and ONNX Runtime Android with dynamic model hot-swap, object detection, face matching, tracking, line crossing, and zone analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
