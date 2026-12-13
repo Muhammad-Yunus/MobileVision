@@ -201,6 +201,21 @@ class OnnxEngineManager {
      * cascading fallbacks (in case a vendor NNAPI HAL rejects specific graph operators at session
      * creation time).
      */
+    private enum class EpBackend {
+        QNN_XNNPACK,
+        NNAPI_FP16_XNNPACK,
+        NNAPI_FP16,
+        NNAPI_BASIC,
+        XNNPACK,
+        CPU,
+    }
+
+    private data class EpPlan(
+        val backend: EpBackend,
+        val label: String,
+        val useXnnpackThreadTuning: Boolean,
+    )
+
     private fun createAcceleratedSession(
         modelPath: String,
         settings: RuntimeSettings,
@@ -212,115 +227,98 @@ class OnnxEngineManager {
         val hasXnnpack = OrtProvider.XNNPACK in available
         val hasQnn = OrtProvider.QNN in available
 
-        data class EpAttempt(
-            val label: String,
-            val useXnnpackThreadTuning: Boolean,
-            val configure: (OrtSession.SessionOptions) -> Unit,
-        )
-
-        val attempts = buildList {
-            when (settings.executionProvider) {
-                ExecutionProviderOption.AUTO -> {
-                    if (hasQnn) {
-                        add(
-                            EpAttempt("QNN HTP + XNNPACK (${threads}T)", useXnnpackThreadTuning = hasXnnpack) { opts ->
-                                opts.addQnn(mapOf("backend_path" to "libQnnHtp.so", "htp_performance_mode" to "burst"))
-                                if (hasXnnpack) opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                            }
-                        )
-                    }
-                    if (hasFp16Nnapi && hasXnnpack) {
-                        add(
-                            EpAttempt("NNAPI FP16 + XNNPACK (${threads}T)", useXnnpackThreadTuning = true) { opts ->
-                                opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
-                                opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                            }
-                        )
-                    }
-                    if (hasFp16Nnapi) {
-                        add(
-                            EpAttempt("NNAPI FP16 (NPU/GPU)", useXnnpackThreadTuning = false) { opts ->
-                                opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
-                            }
-                        )
-                    }
-                    if (hasXnnpack) {
-                        add(
-                            EpAttempt("XNNPACK (${threads}T SIMD)", useXnnpackThreadTuning = true) { opts ->
-                                opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                            }
-                        )
-                    }
-                    add(EpAttempt("Standard CPU (${threads}T)", useXnnpackThreadTuning = false) {})
+        val plans = ArrayList<EpPlan>(5)
+        when (settings.executionProvider) {
+            ExecutionProviderOption.AUTO -> {
+                if (hasQnn) {
+                    plans.add(EpPlan(EpBackend.QNN_XNNPACK, "QNN HTP + XNNPACK (${threads}T)", hasXnnpack))
                 }
-
-                ExecutionProviderOption.NNAPI_FP16 -> {
-                    if (hasFp16Nnapi && hasXnnpack) {
-                        add(
-                            EpAttempt("NNAPI FP16 + XNNPACK (${threads}T)", useXnnpackThreadTuning = true) { opts ->
-                                opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
-                                opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                            }
-                        )
-                    }
-                    if (hasFp16Nnapi) {
-                        add(
-                            EpAttempt("NNAPI FP16 (NPU/GPU)", useXnnpackThreadTuning = false) { opts ->
-                                opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
-                            }
-                        )
-                    }
-                    if (hasNnapi) {
-                        add(
-                            EpAttempt("NNAPI (NPU/GPU)", useXnnpackThreadTuning = false) { opts ->
-                                opts.addNnapi()
-                            }
-                        )
-                    }
-                    if (hasXnnpack) {
-                        add(
-                            EpAttempt("XNNPACK (NNAPI Fallback)", useXnnpackThreadTuning = true) { opts ->
-                                opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                            }
-                        )
-                    }
-                    add(EpAttempt("CPU (NNAPI Fallback)", useXnnpackThreadTuning = false) {})
+                if (hasFp16Nnapi && hasXnnpack) {
+                    plans.add(EpPlan(EpBackend.NNAPI_FP16_XNNPACK, "NNAPI FP16 + XNNPACK (${threads}T)", true))
                 }
-
-                ExecutionProviderOption.XNNPACK -> {
-                    if (hasXnnpack) {
-                        add(
-                            EpAttempt("XNNPACK (${threads}T SIMD)", useXnnpackThreadTuning = true) { opts ->
-                                opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                            }
-                        )
-                    }
-                    add(EpAttempt("Standard CPU (${threads}T)", useXnnpackThreadTuning = false) {})
+                if (hasFp16Nnapi) {
+                    plans.add(EpPlan(EpBackend.NNAPI_FP16, "NNAPI FP16 (NPU/GPU)", false))
                 }
-
-                ExecutionProviderOption.CPU -> {
-                    add(EpAttempt("Standard CPU (${threads}T)", useXnnpackThreadTuning = false) {})
+                if (hasXnnpack) {
+                    plans.add(EpPlan(EpBackend.XNNPACK, "XNNPACK (${threads}T SIMD)", true))
                 }
+                plans.add(EpPlan(EpBackend.CPU, "Standard CPU (${threads}T)", false))
+            }
+
+            ExecutionProviderOption.NNAPI_FP16 -> {
+                if (hasFp16Nnapi && hasXnnpack) {
+                    plans.add(EpPlan(EpBackend.NNAPI_FP16_XNNPACK, "NNAPI FP16 + XNNPACK (${threads}T)", true))
+                }
+                if (hasFp16Nnapi) {
+                    plans.add(EpPlan(EpBackend.NNAPI_FP16, "NNAPI FP16 (NPU/GPU)", false))
+                }
+                if (hasNnapi) {
+                    plans.add(EpPlan(EpBackend.NNAPI_BASIC, "NNAPI (NPU/GPU)", false))
+                }
+                if (hasXnnpack) {
+                    plans.add(EpPlan(EpBackend.XNNPACK, "XNNPACK (NNAPI Fallback)", true))
+                }
+                plans.add(EpPlan(EpBackend.CPU, "CPU (NNAPI Fallback)", false))
+            }
+
+            ExecutionProviderOption.XNNPACK -> {
+                if (hasXnnpack) {
+                    plans.add(EpPlan(EpBackend.XNNPACK, "XNNPACK (${threads}T SIMD)", true))
+                }
+                plans.add(EpPlan(EpBackend.CPU, "Standard CPU (${threads}T)", false))
+            }
+
+            ExecutionProviderOption.CPU -> {
+                plans.add(EpPlan(EpBackend.CPU, "Standard CPU (${threads}T)", false))
             }
         }
 
         var lastError: Throwable? = null
-        for (attempt in attempts) {
-            val result = runCatching {
-                buildBaseSessionOptions(
-                    threads = threads,
-                    useXnnpackThreadPool = attempt.useXnnpackThreadTuning,
-                ).use { options ->
-                    attempt.configure(options)
-                    env.createSession(modelPath, options) to attempt.label
-                }
+        for (plan in plans) {
+            try {
+                val session = createSessionForPlan(modelPath, plan, threads, hasXnnpack)
+                return session to plan.label
+            } catch (t: Throwable) {
+                lastError = t
             }
-            if (result.isSuccess) {
-                return result.getOrThrow()
-            }
-            lastError = result.exceptionOrNull()
         }
         throw lastError ?: IllegalStateException("Unable to initialize ONNX Runtime session.")
+    }
+
+    private fun createSessionForPlan(
+        modelPath: String,
+        plan: EpPlan,
+        threads: Int,
+        hasXnnpack: Boolean,
+    ): OrtSession {
+        return buildBaseSessionOptions(
+            threads = threads,
+            useXnnpackThreadPool = plan.useXnnpackThreadTuning,
+        ).use { options ->
+            when (plan.backend) {
+                EpBackend.QNN_XNNPACK -> {
+                    options.addQnn(mapOf("backend_path" to "libQnnHtp.so", "htp_performance_mode" to "burst"))
+                    if (hasXnnpack) {
+                        options.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                    }
+                }
+                EpBackend.NNAPI_FP16_XNNPACK -> {
+                    options.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+                    options.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                }
+                EpBackend.NNAPI_FP16 -> {
+                    options.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+                }
+                EpBackend.NNAPI_BASIC -> {
+                    options.addNnapi()
+                }
+                EpBackend.XNNPACK -> {
+                    options.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                }
+                EpBackend.CPU -> Unit
+            }
+            env.createSession(modelPath, options)
+        }
     }
 
     private fun buildBaseSessionOptions(

@@ -115,7 +115,11 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
     val modelsDirectoryPath: String
         get() = modelRepository.modelsDir.absolutePath
 
-    private val preprocessTask = Runnable {
+    private val preprocessTask = Runnable { runPreprocessLoop() }
+
+    private val inferenceTask = Runnable { runInferenceLoop() }
+
+    private fun runPreprocessLoop() {
         while (true) {
             val raw: RawCameraFrame
             val slotIndex: Int
@@ -128,7 +132,7 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
                 if (nextRaw == null || stateSnapshot.inputSourceMode != InputSourceMode.LIVE_CAMERA || meta == null) {
                     if (nextRaw != null) freeRawFrames.addLast(nextRaw)
                     preprocessScheduled = false
-                    return@Runnable
+                    return
                 }
                 raw = nextRaw
                 slotIndex = (0..2).first { s -> s != slotInUseByInference && s != readyPacket?.slotIndex }
@@ -178,7 +182,7 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private val inferenceTask = Runnable {
+    private fun runInferenceLoop() {
         while (true) {
             val pkt: PreparedLivePacket
             synchronized(pipelineLock) {
@@ -187,7 +191,7 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
                 if (next == null) {
                     inferenceScheduled = false
                     slotInUseByInference = -1
-                    return@Runnable
+                    return
                 }
                 pkt = next
                 slotInUseByInference = pkt.slotIndex

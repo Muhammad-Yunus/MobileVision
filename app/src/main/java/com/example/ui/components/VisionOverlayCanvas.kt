@@ -104,6 +104,46 @@ fun computeViewportTransform(
     return ViewportTransform(offsetX, offsetY, scaledW, scaledH)
 }
 
+private fun dpPx(density: Density, dpVal: Float): Float = dpVal * density.density
+
+private fun spPx(density: Density, spVal: Float): Float = spVal * density.density * density.fontScale
+
+private fun makeFillPaint(colorArgb: Int = 0): Paint {
+    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    p.style = Paint.Style.FILL
+    if (colorArgb != 0) p.color = colorArgb
+    return p
+}
+
+private fun makeStrokePaint(
+    strokeWidthPx: Float,
+    colorArgb: Int = 0,
+    roundCap: Boolean = false,
+    dashEffect: DashPathEffect? = null,
+): Paint {
+    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    p.style = Paint.Style.STROKE
+    p.strokeWidth = strokeWidthPx
+    if (colorArgb != 0) p.color = colorArgb
+    if (roundCap) p.strokeCap = Paint.Cap.ROUND
+    if (dashEffect != null) p.pathEffect = dashEffect
+    return p
+}
+
+private fun makeTextPaint(
+    tf: Typeface,
+    textSizePx: Float,
+    colorArgb: Int,
+    align: Paint.Align = Paint.Align.LEFT,
+): Paint {
+    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    p.typeface = tf
+    p.textSize = textSizePx
+    p.color = colorArgb
+    p.textAlign = align
+    return p
+}
+
 /**
  * Pre-allocated native Canvas Paints, Paths, and RectFs so draw passes execute in microseconds
  * with zero per-frame TextMeasurer layouts or object allocations.
@@ -113,172 +153,72 @@ private class OverlayNativePaints(
     monoTypeface: Typeface,
     interTypeface: Typeface,
 ) {
-    val px1: Float
-    val reticleMarginX: Float
-    val reticleMarginTop: Float
-    val reticleMarginBottom: Float
-    val reticleCornerLen: Float
-    val reticleRadius: Float
-    val reticleDotRadius: Float
-    val padH: Float
-    val padV: Float
-    val pillPadH: Float
-    val pillPadV: Float
-    val badgeRadius: Float
-    val pillRadius: Float
-    val arrowLen: Float
-    val vertexOuterRadius: Float
-    val vertexInnerRadius: Float
-    val lineDotRadius: Float
-    val trajDotRadius: Float
-    val keypointRadius: Float
-    val enrolledChipPadV: Float
+    val px1: Float = dpPx(density, 1f)
+    val reticleMarginX: Float = dpPx(density, 28f)
+    val reticleMarginTop: Float = dpPx(density, 104f)
+    val reticleMarginBottom: Float = dpPx(density, 164f)
+    val reticleCornerLen: Float = dpPx(density, 22f)
+    val reticleRadius: Float = dpPx(density, 22f)
+    val reticleDotRadius: Float = dpPx(density, 2.5f)
+    val padH: Float = dpPx(density, 6f)
+    val padV: Float = dpPx(density, 3f)
+    val pillPadH: Float = dpPx(density, 10f)
+    val pillPadV: Float = dpPx(density, 5f)
+    val badgeRadius: Float = dpPx(density, 5f)
+    val pillRadius: Float = dpPx(density, 8f)
+    val arrowLen: Float = dpPx(density, 22f)
+    val vertexOuterRadius: Float = dpPx(density, 6f)
+    val vertexInnerRadius: Float = dpPx(density, 4f)
+    val lineDotRadius: Float = dpPx(density, 4.5f)
+    val trajDotRadius: Float = dpPx(density, 4f)
+    val keypointRadius: Float = dpPx(density, 3.5f)
+    val enrolledChipPadV: Float = dpPx(density, 2f)
 
-    val reticleStrokePaint: Paint
-    val reticleDotPaint: Paint
-    val boxFillPaint: Paint
-    val boxStrokePaint: Paint
-    val bracketStrokePaint: Paint
-    val trajStrokePaint: Paint
-    val kpLinePaint: Paint
-    val kpDotPaint: Paint
-    val solidFillPaint: Paint
-    val pillStrokePaint: Paint
-    val badgeTextPaint: Paint
-    val enrolledTextPaint: Paint
-    val zoneFillPaint: Paint
-    val zoneDashPaint: Paint
-    val zoneTitlePaint: Paint
-    val zoneStatusPaint: Paint
-    val lineGlowPaint: Paint
-    val lineCorePaint: Paint
-    val lineArrowPaint: Paint
-    val lineLabelPaint: Paint
+    val reticleStrokePaint: Paint = makeStrokePaint(
+        strokeWidthPx = dpPx(density, 1.6f),
+        colorArgb = Color.White.copy(alpha = 0.45f).toArgb(),
+    )
+    val reticleDotPaint: Paint = makeFillPaint(VisionCyan.copy(alpha = 0.65f).toArgb())
+    val boxFillPaint: Paint = makeFillPaint()
+    val boxStrokePaint: Paint = makeStrokePaint(strokeWidthPx = dpPx(density, 2.2f))
+    val bracketStrokePaint: Paint = makeStrokePaint(strokeWidthPx = dpPx(density, 2.6f), roundCap = true)
+    val trajStrokePaint: Paint = makeStrokePaint(strokeWidthPx = dpPx(density, 2.4f), roundCap = true)
+    val kpLinePaint: Paint = makeStrokePaint(
+        strokeWidthPx = dpPx(density, 2f),
+        colorArgb = VisionCyan.copy(alpha = 0.85f).toArgb(),
+    )
+    val kpDotPaint: Paint = makeFillPaint(VisionEmerald.toArgb())
+    val solidFillPaint: Paint = makeFillPaint()
+    val pillStrokePaint: Paint = makeStrokePaint(strokeWidthPx = dpPx(density, 1f))
+    val badgeTextPaint: Paint = makeTextPaint(monoTypeface, spPx(density, 11f), 0xFF061018.toInt())
+    val enrolledTextPaint: Paint = makeTextPaint(interTypeface, spPx(density, 9f), VisionEmerald.toArgb())
+    val zoneFillPaint: Paint = makeFillPaint(VisionAmber.copy(alpha = 0.24f).toArgb())
+    val zoneDashPaint: Paint = makeStrokePaint(
+        strokeWidthPx = dpPx(density, 2.2f),
+        colorArgb = VisionAmber.toArgb(),
+        dashEffect = DashPathEffect(floatArrayOf(14f, 10f), 0f),
+    )
+    val zoneTitlePaint: Paint = makeTextPaint(interTypeface, spPx(density, 12f), 0xFFFEF3C7.toInt(), Paint.Align.CENTER)
+    val zoneStatusPaint: Paint = makeTextPaint(monoTypeface, spPx(density, 11f), 0xFFFEF3C7.toInt())
+    val lineGlowPaint: Paint = makeStrokePaint(
+        strokeWidthPx = dpPx(density, 7f),
+        colorArgb = VisionCyan.copy(alpha = 0.28f).toArgb(),
+        roundCap = true,
+    )
+    val lineCorePaint: Paint = makeStrokePaint(
+        strokeWidthPx = dpPx(density, 2.6f),
+        colorArgb = VisionCyan.toArgb(),
+        roundCap = true,
+    )
+    val lineArrowPaint: Paint = makeStrokePaint(
+        strokeWidthPx = dpPx(density, 2f),
+        colorArgb = VisionCyan.toArgb(),
+        roundCap = true,
+    )
+    val lineLabelPaint: Paint = makeTextPaint(monoTypeface, spPx(density, 11f), VisionTextPrimary.toArgb())
 
     val reusablePath = Path()
     val reusableRect = RectF()
-
-    init {
-        with(density) {
-            px1 = 1.dp.toPx()
-            reticleMarginX = 28.dp.toPx()
-            reticleMarginTop = 104.dp.toPx()
-            reticleMarginBottom = 164.dp.toPx()
-            reticleCornerLen = 22.dp.toPx()
-            reticleRadius = 22.dp.toPx()
-            reticleDotRadius = 2.5.dp.toPx()
-            padH = 6.dp.toPx()
-            padV = 3.dp.toPx()
-            pillPadH = 10.dp.toPx()
-            pillPadV = 5.dp.toPx()
-            badgeRadius = 5.dp.toPx()
-            pillRadius = 8.dp.toPx()
-            arrowLen = 22.dp.toPx()
-            vertexOuterRadius = 6.dp.toPx()
-            vertexInnerRadius = 4.dp.toPx()
-            lineDotRadius = 4.5.dp.toPx()
-            trajDotRadius = 4.dp.toPx()
-            keypointRadius = 3.5.dp.toPx()
-            enrolledChipPadV = 2.dp.toPx()
-
-            reticleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 1.6.dp.toPx()
-                color = Color.White.copy(alpha = 0.45f).toArgb()
-            }
-            reticleDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-                color = VisionCyan.copy(alpha = 0.65f).toArgb()
-            }
-            boxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-            }
-            boxStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 2.2.dp.toPx()
-            }
-            bracketStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 2.6.dp.toPx()
-                strokeCap = Paint.Cap.ROUND
-            }
-            trajStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 2.4.dp.toPx()
-                strokeCap = Paint.Cap.ROUND
-            }
-            kpLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 2.dp.toPx()
-                color = VisionCyan.copy(alpha = 0.85f).toArgb()
-            }
-            kpDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-                color = VisionEmerald.toArgb()
-            }
-            solidFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-            }
-            pillStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 1.dp.toPx()
-            }
-            badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                typeface = monoTypeface
-                textSize = 11.sp.toPx()
-                color = 0xFF061018.toInt()
-            }
-            enrolledTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                typeface = interTypeface
-                textSize = 9.sp.toPx()
-                color = VisionEmerald.toArgb()
-            }
-            zoneFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-                color = VisionAmber.copy(alpha = 0.24f).toArgb()
-            }
-            zoneDashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 2.2.dp.toPx()
-                color = VisionAmber.toArgb()
-                pathEffect = DashPathEffect(floatArrayOf(14f, 10f), 0f)
-            }
-            zoneTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                typeface = interTypeface
-                textSize = 12.sp.toPx()
-                color = 0xFFFEF3C7.toInt()
-                textAlign = Paint.Align.CENTER
-            }
-            zoneStatusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                typeface = monoTypeface
-                textSize = 11.sp.toPx()
-                color = 0xFFFEF3C7.toInt()
-            }
-            lineGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 7.dp.toPx()
-                strokeCap = Paint.Cap.ROUND
-                color = VisionCyan.copy(alpha = 0.28f).toArgb()
-            }
-            lineCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 2.6.dp.toPx()
-                strokeCap = Paint.Cap.ROUND
-                color = VisionCyan.toArgb()
-            }
-            lineArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 2.dp.toPx()
-                strokeCap = Paint.Cap.ROUND
-                color = VisionCyan.toArgb()
-            }
-            lineLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                typeface = monoTypeface
-                textSize = 11.sp.toPx()
-                color = VisionTextPrimary.toArgb()
-            }
-        }
-    }
 }
 
 @Composable
@@ -433,7 +373,7 @@ fun VisionOverlayCanvas(
                 boxTop = top,
                 det = det,
                 badgeColorArgb = baseColorArgb,
-                paints = paints,
+                p = paints,
             )
         }
     }
