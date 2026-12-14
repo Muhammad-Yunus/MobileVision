@@ -44,6 +44,7 @@ sealed interface PreparedTensorData {
 
     data class FloatTensorData(
         val buffer: FloatBuffer,
+        val array: FloatArray,
         val shape: LongArray,
         override val transform: LetterboxTransform,
     ) : PreparedTensorData
@@ -56,6 +57,7 @@ sealed interface PreparedTensorData {
 
     data class ByteTensorData(
         val buffer: ByteBuffer,
+        val array: ByteArray,
         val shape: LongArray,
         override val transform: LetterboxTransform,
     ) : PreparedTensorData
@@ -182,6 +184,10 @@ object TensorPreprocessor {
         val lut0Fp16 = ShortArray(256)
         val lut1Fp16 = ShortArray(256)
         val lut2Fp16 = ShortArray(256)
+        var quantLutKey: Long = 0L
+        val lut0Byte = ByteArray(256)
+        val lut1Byte = ByteArray(256)
+        val lut2Byte = ByteArray(256)
 
         // Cached raw-camera-to-tensor axis mapping (recomputed only on resolution/rotation change)
         var geomKey: Long = 0L
@@ -214,7 +220,7 @@ object TensorPreprocessor {
         }
 
         fun obtainFloatScratch(elementCount: Int): Pair<FloatArray, FloatBuffer> {
-            if (floatArray.size < elementCount) {
+            if (floatArray.size != elementCount) {
                 floatArray = FloatArray(elementCount)
                 padFillKey = 0L
             }
@@ -234,7 +240,7 @@ object TensorPreprocessor {
         }
 
         fun obtainHalfScratch(elementCount: Int): Pair<ShortArray, ShortBuffer> {
-            if (shortArray.size < elementCount) {
+            if (shortArray.size != elementCount) {
                 shortArray = ShortArray(elementCount)
                 padFillKey = 0L
             }
@@ -254,7 +260,7 @@ object TensorPreprocessor {
         }
 
         fun obtainByteScratch(byteCount: Int): Pair<ByteArray, ByteBuffer> {
-            if (byteArray.size < byteCount) {
+            if (byteArray.size != byteCount) {
                 byteArray = ByteArray(byteCount)
                 padFillKey = 0L
             }
@@ -316,6 +322,55 @@ object TensorPreprocessor {
                 }
             }
             lutKey = key
+            padFillKey = 0L
+        }
+
+        fun ensureQuantizedByteLuts(
+            mean: FloatArray,
+            std: FloatArray,
+            isSignedInt8: Boolean,
+            quantScale: Float,
+            quantZeroPoint: Int,
+        ) {
+            val m0 = mean.getOrElse(0) { 0f }
+            val m1 = mean.getOrElse(1) { 0f }
+            val m2 = mean.getOrElse(2) { 0f }
+            val s0 = std.getOrElse(0) { 255f }.let { if (it == 0f) 1f else it }
+            val s1 = std.getOrElse(1) { 255f }.let { if (it == 0f) 1f else it }
+            val s2 = std.getOrElse(2) { 255f }.let { if (it == 0f) 1f else it }
+            val safeQScale = if (quantScale == 0f) 1f else quantScale
+
+            var key = m0.toBits().toLong()
+            key = key * 31L + m1.toBits().toLong()
+            key = key * 31L + m2.toBits().toLong()
+            key = key * 31L + s0.toBits().toLong()
+            key = key * 31L + s1.toBits().toLong()
+            key = key * 31L + s2.toBits().toLong()
+            key = key * 31L + safeQScale.toBits().toLong()
+            key = key * 31L + quantZeroPoint.toLong()
+            key = key * 31L + (if (isSignedInt8) 1L else 0L)
+            if (key == quantLutKey) return
+
+            val invS0 = 1f / s0
+            val invS1 = 1f / s1
+            val invS2 = 1f / s2
+            val bias0 = m0 * invS0
+            val bias1 = m1 * invS1
+            val bias2 = m2 * invS2
+            val invQScale = 1f / safeQScale
+            val minQ = if (isSignedInt8) -128 else 0
+            val maxQ = if (isSignedInt8) 127 else 255
+
+            for (v in 0 until 256) {
+                val fv = v.toFloat()
+                val f0 = fv * invS0 - bias0
+                val f1 = fv * invS1 - bias1
+                val f2 = fv * invS2 - bias2
+                lut0Byte[v] = kotlin.math.round(f0 * invQScale + quantZeroPoint).toInt().coerceIn(minQ, maxQ).toByte()
+                lut1Byte[v] = kotlin.math.round(f1 * invQScale + quantZeroPoint).toInt().coerceIn(minQ, maxQ).toByte()
+                lut2Byte[v] = kotlin.math.round(f2 * invQScale + quantZeroPoint).toInt().coerceIn(minQ, maxQ).toByte()
+            }
+            quantLutKey = key
             padFillKey = 0L
         }
 
@@ -383,6 +438,9 @@ object TensorPreprocessor {
         isNchw: Boolean,
         isFloatInput: Boolean,
         isFloat16Input: Boolean = false,
+        isSignedInt8Input: Boolean = false,
+        quantScale: Float = 1f,
+        quantZeroPoint: Int = 0,
         bgrOrder: Boolean,
         mean: FloatArray,
         std: FloatArray,
@@ -406,19 +464,45 @@ object TensorPreprocessor {
             longArrayOf(1L, targetHeight.toLong(), targetWidth.toLong(), 3L)
         }
 
+        val useQuantByteLut = !isFloatInput && !isFloat16Input &&
+            (isSignedInt8Input || quantScale != 1f || quantZeroPoint != 0)
         if (isFloatInput || isFloat16Input) {
             scratch.ensureNormalizationLuts(mean, std, includeFp16 = isFloat16Input)
+        } else if (useQuantByteLut) {
+            scratch.ensureQuantizedByteLuts(mean, std, isSignedInt8Input, quantScale, quantZeroPoint)
         }
 
         val modeTag = (if (isNchw) 1L else 0L) or
             (if (bgrOrder) 2L else 0L) or
             (if (isFloat16Input) 4L else if (isFloatInput) 8L else 16L)
-        val desiredPadKey = scratch.geomKey * 31L + scratch.lutKey * 7L + modeTag
+        val activeLutKey = if (useQuantByteLut) scratch.quantLutKey else scratch.lutKey
+        val desiredPadKey = scratch.geomKey * 31L + activeLutKey * 7L + modeTag
 
         if (!isFloatInput && !isFloat16Input) {
             val (byteArr, byteBuf) = scratch.obtainByteScratch(totalElements)
+            val bl0 = scratch.lut0Byte
+            val bl1 = scratch.lut1Byte
+            val bl2 = scratch.lut2Byte
             if (scratch.padFillKey != desiredPadKey) {
-                java.util.Arrays.fill(byteArr, 0, totalElements, LETTERBOX_GRAY_BYTE)
+                if (useQuantByteLut) {
+                    val p0 = bl0[114]
+                    val p1 = bl1[114]
+                    val p2 = bl2[114]
+                    if (isNchw) {
+                        java.util.Arrays.fill(byteArr, 0, pixelCount, p0)
+                        java.util.Arrays.fill(byteArr, pixelCount, pixelCount * 2, p1)
+                        java.util.Arrays.fill(byteArr, pixelCount * 2, totalElements, p2)
+                    } else {
+                        var i = 0
+                        while (i < totalElements) {
+                            byteArr[i++] = p0
+                            byteArr[i++] = p1
+                            byteArr[i++] = p2
+                        }
+                    }
+                } else {
+                    java.util.Arrays.fill(byteArr, 0, totalElements, LETTERBOX_GRAY_BYTE)
+                }
                 scratch.padFillKey = desiredPadKey
             }
             if (isNchw) {
@@ -433,7 +517,17 @@ object TensorPreprocessor {
                     for (tx in ax0 until ax1) {
                         val off = yOff + xTerms[tx]
                         if (off in 0 until maxValidOffset) {
-                            if (bgrOrder) {
+                            if (useQuantByteLut) {
+                                if (bgrOrder) {
+                                    byteArr[out0] = bl0[srcBytes[off + 2].toInt() and 0xFF]
+                                    byteArr[out1] = bl1[srcBytes[off + 1].toInt() and 0xFF]
+                                    byteArr[out2] = bl2[srcBytes[off].toInt() and 0xFF]
+                                } else {
+                                    byteArr[out0] = bl0[srcBytes[off].toInt() and 0xFF]
+                                    byteArr[out1] = bl1[srcBytes[off + 1].toInt() and 0xFF]
+                                    byteArr[out2] = bl2[srcBytes[off + 2].toInt() and 0xFF]
+                                }
+                            } else if (bgrOrder) {
                                 byteArr[out0] = srcBytes[off + 2]
                                 byteArr[out1] = srcBytes[off + 1]
                                 byteArr[out2] = srcBytes[off]
@@ -455,7 +549,17 @@ object TensorPreprocessor {
                     for (tx in ax0 until ax1) {
                         val off = yOff + xTerms[tx]
                         if (off in 0 until maxValidOffset) {
-                            if (bgrOrder) {
+                            if (useQuantByteLut) {
+                                if (bgrOrder) {
+                                    byteArr[outIdx] = bl0[srcBytes[off + 2].toInt() and 0xFF]
+                                    byteArr[outIdx + 1] = bl1[srcBytes[off + 1].toInt() and 0xFF]
+                                    byteArr[outIdx + 2] = bl2[srcBytes[off].toInt() and 0xFF]
+                                } else {
+                                    byteArr[outIdx] = bl0[srcBytes[off].toInt() and 0xFF]
+                                    byteArr[outIdx + 1] = bl1[srcBytes[off + 1].toInt() and 0xFF]
+                                    byteArr[outIdx + 2] = bl2[srcBytes[off + 2].toInt() and 0xFF]
+                                }
+                            } else if (bgrOrder) {
                                 byteArr[outIdx] = srcBytes[off + 2]
                                 byteArr[outIdx + 1] = srcBytes[off + 1]
                                 byteArr[outIdx + 2] = srcBytes[off]
@@ -471,7 +575,7 @@ object TensorPreprocessor {
             }
             byteBuf.put(byteArr, 0, totalElements)
             byteBuf.rewind()
-            return PreparedTensorData.ByteTensorData(byteBuf, shape, mapping.transform)
+            return PreparedTensorData.ByteTensorData(byteBuf, byteArr, shape, mapping.transform)
         }
 
         val lut0 = scratch.lut0
@@ -677,7 +781,7 @@ object TensorPreprocessor {
 
         floatBuf.put(floatArr, 0, totalElements)
         floatBuf.rewind()
-        return PreparedTensorData.FloatTensorData(floatBuf, shape, mapping.transform)
+        return PreparedTensorData.FloatTensorData(floatBuf, floatArr, shape, mapping.transform)
     }
 
     fun prepare(
@@ -687,6 +791,9 @@ object TensorPreprocessor {
         isNchw: Boolean,
         isFloatInput: Boolean,
         isFloat16Input: Boolean = false,
+        isSignedInt8Input: Boolean = false,
+        quantScale: Float = 1f,
+        quantZeroPoint: Int = 0,
         bgrOrder: Boolean,
         mean: FloatArray,
         std: FloatArray,
@@ -729,45 +836,72 @@ object TensorPreprocessor {
 
         if (!isFloatInput && !isFloat16Input) {
             val (byteArr, byteBuf) = scratch.obtainByteScratch(totalElements)
+            val useQuantByteLut = isSignedInt8Input || quantScale != 1f || quantZeroPoint != 0
+            if (useQuantByteLut) {
+                scratch.ensureQuantizedByteLuts(mean, std, isSignedInt8Input, quantScale, quantZeroPoint)
+            }
+            val bl0 = scratch.lut0Byte
+            val bl1 = scratch.lut1Byte
+            val bl2 = scratch.lut2Byte
             if (isNchw) {
                 val gOffset = pixelCount
                 val bOffset = pixelCount * 2
                 for (i in 0 until pixelCount) {
                     val px = pixels[i]
-                    val r = ((px shr 16) and 0xFF).toByte()
-                    val g = ((px shr 8) and 0xFF).toByte()
-                    val b = (px and 0xFF).toByte()
-                    if (bgrOrder) {
-                        byteArr[i] = b
-                        byteArr[gOffset + i] = g
-                        byteArr[bOffset + i] = r
+                    val r = (px shr 16) and 0xFF
+                    val g = (px shr 8) and 0xFF
+                    val b = px and 0xFF
+                    if (useQuantByteLut) {
+                        if (bgrOrder) {
+                            byteArr[i] = bl0[b]
+                            byteArr[gOffset + i] = bl1[g]
+                            byteArr[bOffset + i] = bl2[r]
+                        } else {
+                            byteArr[i] = bl0[r]
+                            byteArr[gOffset + i] = bl1[g]
+                            byteArr[bOffset + i] = bl2[b]
+                        }
+                    } else if (bgrOrder) {
+                        byteArr[i] = b.toByte()
+                        byteArr[gOffset + i] = g.toByte()
+                        byteArr[bOffset + i] = r.toByte()
                     } else {
-                        byteArr[i] = r
-                        byteArr[gOffset + i] = g
-                        byteArr[bOffset + i] = b
+                        byteArr[i] = r.toByte()
+                        byteArr[gOffset + i] = g.toByte()
+                        byteArr[bOffset + i] = b.toByte()
                     }
                 }
             } else {
                 var outIdx = 0
                 for (i in 0 until pixelCount) {
                     val px = pixels[i]
-                    val r = ((px shr 16) and 0xFF).toByte()
-                    val g = ((px shr 8) and 0xFF).toByte()
-                    val b = (px and 0xFF).toByte()
-                    if (bgrOrder) {
-                        byteArr[outIdx++] = b
-                        byteArr[outIdx++] = g
-                        byteArr[outIdx++] = r
+                    val r = (px shr 16) and 0xFF
+                    val g = (px shr 8) and 0xFF
+                    val b = px and 0xFF
+                    if (useQuantByteLut) {
+                        if (bgrOrder) {
+                            byteArr[outIdx++] = bl0[b]
+                            byteArr[outIdx++] = bl1[g]
+                            byteArr[outIdx++] = bl2[r]
+                        } else {
+                            byteArr[outIdx++] = bl0[r]
+                            byteArr[outIdx++] = bl1[g]
+                            byteArr[outIdx++] = bl2[b]
+                        }
+                    } else if (bgrOrder) {
+                        byteArr[outIdx++] = b.toByte()
+                        byteArr[outIdx++] = g.toByte()
+                        byteArr[outIdx++] = r.toByte()
                     } else {
-                        byteArr[outIdx++] = r
-                        byteArr[outIdx++] = g
-                        byteArr[outIdx++] = b
+                        byteArr[outIdx++] = r.toByte()
+                        byteArr[outIdx++] = g.toByte()
+                        byteArr[outIdx++] = b.toByte()
                     }
                 }
             }
             byteBuf.put(byteArr, 0, totalElements)
             byteBuf.rewind()
-            return PreparedTensorData.ByteTensorData(byteBuf, shape, transform)
+            return PreparedTensorData.ByteTensorData(byteBuf, byteArr, shape, transform)
         }
 
         scratch.ensureNormalizationLuts(mean, std, includeFp16 = isFloat16Input)
@@ -862,7 +996,7 @@ object TensorPreprocessor {
         // Single bulk JNI copy into direct native memory instead of 1.2M per-channel put() calls
         floatBuf.put(floatArr, 0, totalElements)
         floatBuf.rewind()
-        return PreparedTensorData.FloatTensorData(floatBuf, shape, transform)
+        return PreparedTensorData.FloatTensorData(floatBuf, floatArr, shape, transform)
     }
 
     /**

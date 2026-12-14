@@ -234,7 +234,9 @@ class VisionPipelineUnitTest {
         assertEquals(ExecutionProviderOption.AUTO, RuntimeSettings().executionProvider)
         assertEquals(ExecutionProviderOption.AUTO, SettingsRepository.parseExecutionProvider(null))
         assertEquals(ExecutionProviderOption.XNNPACK, SettingsRepository.parseExecutionProvider("CPU_XNNPACK"))
-        assertEquals(ExecutionProviderOption.NNAPI_FP16, SettingsRepository.parseExecutionProvider("NNAPI"))
+        assertEquals(ExecutionProviderOption.NPU, SettingsRepository.parseExecutionProvider("NNAPI"))
+        assertEquals(ExecutionProviderOption.NPU, SettingsRepository.parseExecutionProvider("NNAPI_FP16"))
+        assertEquals(ExecutionProviderOption.GPU, SettingsRepository.parseExecutionProvider("GPU"))
         assertEquals(ExecutionProviderOption.CPU, SettingsRepository.parseExecutionProvider("CPU"))
         assertEquals(ExecutionProviderOption.AUTO, SettingsRepository.parseExecutionProvider("UNKNOWN_LEGACY"))
     }
@@ -294,6 +296,88 @@ class VisionPipelineUnitTest {
     }
 
     @Test
+    fun yolo11TfliteNormalized_decodesNhWcLiteRtOutputAccurately() {
+        val numAnchors = 100
+        val channels = 84
+        val data = FloatArray(channels * numAnchors)
+        val a = 12
+        // Ultralytics .tflite emits normalized [0..1] box coords (e.g., 0.50, 0.50, 0.25, 0.30)
+        data[0 * numAnchors + a] = 0.50f
+        data[1 * numAnchors + a] = 0.50f
+        data[2 * numAnchors + a] = 0.25f
+        data[3 * numAnchors + a] = 0.30f
+        data[(4 + 0) * numAnchors + a] = 0.91f // class 0 = "person"
+
+        val meta = OnnxModelMetadata(
+            id = "yolo11n_tflite",
+            fileName = "yolo11n_litert_gpu_fp16_416.tflite",
+            filePath = "/tmp/yolo11n_litert_gpu_fp16_416.tflite",
+            precisionLabel = "FP16",
+            taskMode = VisionTaskMode.OBJECT_DETECTION,
+            inputTensorName = "images",
+            inputTensorShapeText = "1x416x416x3 NHWC",
+            inputWidth = 416,
+            inputHeight = 416,
+            isNchw = false,
+            isFloatInput = true,
+            bgrOrder = false,
+            normalizeMean = floatArrayOf(0f, 0f, 0f),
+            normalizeStd = floatArrayOf(255f, 255f, 255f),
+            decoderHint = "yolo_v8",
+            acceleratorLabel = "LiteRT GPU FP16",
+            runtimeType = com.example.model.ModelRuntimeType.LITERT,
+            manifestValid = true,
+            manifestStatusText = "TFLite Metadata (80 classes)",
+            labels = emptyList(),
+            fileSizeBytes = 5_000L,
+            inputSpecs = emptyList(),
+            outputSpecs = emptyList(),
+            summarySubtext = "Object Detection",
+        )
+        val tf = LetterboxTransform(416, 416, 416, 416, 1f, 0f, 0f)
+        val out = TaskOutputDecoders.decode(
+            tensors = listOf(TaskOutputDecoders.RawTensor("Identity", longArrayOf(1L, 84L, numAnchors.toLong()), data)),
+            metadata = meta,
+            activeTask = VisionTaskMode.OBJECT_DETECTION,
+            transform = tf,
+            confThreshold = 0.50f,
+            iouThreshold = 0.45f,
+            enrolledFaces = emptyList(),
+        )
+        assertEquals(1, out.detections.size)
+        val det = out.detections.first()
+        assertEquals("person", det.label)
+        assertEquals(0.375f, det.box.left, 0.01f)
+        assertEquals(0.35f, det.box.top, 0.01f)
+        assertEquals(0.625f, det.box.right, 0.01f)
+        assertEquals(0.65f, det.box.bottom, 0.01f)
+    }
+
+    @Test
+    fun tfliteFlatBufferInspector_parsesShapesAndQuantizationParameters() {
+        // Minimal valid TFL3 FlatBuffer matching schema.fbs:
+        // Model (root) -> subgraphs[0] -> tensors[input(INT8 1x416x416x3), output(INT8 1x84x3549)]
+        val fb = buildMinimalSyntheticTfliteFlatBuffer()
+        val inspection = com.example.engine.TfliteFlatBufferInspector.inspect(fb)
+
+        assertEquals(1, inspection.inputs.size)
+        assertEquals(1, inspection.outputs.size)
+        val inp = inspection.inputs[0]
+        assertEquals("images", inp.name)
+        assertEquals("INT8", inp.dataType)
+        assertTrue(longArrayOf(1L, 416L, 416L, 3L).contentEquals(inp.shape))
+        assertEquals(0.003921569f, inp.quantScale, 1e-6f)
+        assertEquals(-128, inp.quantZeroPoint)
+
+        val out = inspection.outputs[0]
+        assertEquals("output0", out.name)
+        assertEquals("INT8", out.dataType)
+        assertTrue(longArrayOf(1L, 84L, 3549L).contentEquals(out.shape))
+        assertEquals(0.008f, out.quantScale, 1e-6f)
+        assertEquals(-120, out.quantZeroPoint)
+    }
+
+    @Test
     fun rawFrameMappingHelper_mapsRotationsAndMirrorOffsetsCorrectly() {
         // 4x2 raw frame rotated 90 deg becomes 2x4 upright, letterboxed into 4x4 (padX=1..3, activeY=0..4)
         val rot90 = RawFrameMappingHelper.buildAxisByteOffsets(
@@ -328,5 +412,172 @@ class VisionPipelineUnitTest {
         )
         assertEquals(12, mirror0.xTerms[0])
         assertEquals(0, mirror0.xTerms[3])
+    }
+
+    /**
+     * Constructs a valid little-endian TFL3 FlatBuffer matching Google TFLite schema.fbs:
+     * Model { subgraphs (field 2), description (field 3) }
+     * SubGraph { tensors (field 0), inputs (field 1), outputs (field 2) }
+     * Tensor { shape (field 0), type (field 1), name (field 3), quantization (field 4) }
+     * QuantizationParameters { scale (field 2), zero_point (field 3) }
+     */
+    private fun buildMinimalSyntheticTfliteFlatBuffer(): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        fun align4() {
+            while (out.size() % 4 != 0) out.write(0)
+        }
+        fun writeU16(v: Int) {
+            out.write(v and 0xFF)
+            out.write((v ushr 8) and 0xFF)
+        }
+        fun writeI32(v: Int) {
+            out.write(v and 0xFF)
+            out.write((v ushr 8) and 0xFF)
+            out.write((v ushr 16) and 0xFF)
+            out.write((v ushr 24) and 0xFF)
+        }
+        fun writeI64(v: Long) {
+            for (b in 0..7) out.write(((v ushr (b * 8)) and 0xFF).toInt())
+        }
+        fun patchI32(buf: ByteArray, pos: Int, value: Int) {
+            buf[pos] = (value and 0xFF).toByte()
+            buf[pos + 1] = ((value ushr 8) and 0xFF).toByte()
+            buf[pos + 2] = ((value ushr 16) and 0xFF).toByte()
+            buf[pos + 3] = ((value ushr 24) and 0xFF).toByte()
+        }
+
+        // Header placeholder: [root_offset: i32][TFL3]
+        writeI32(0)
+        out.write('T'.code)
+        out.write('F'.code)
+        out.write('L'.code)
+        out.write('3'.code)
+
+        fun writeString(s: String): Int {
+            align4()
+            val pos = out.size()
+            val bytes = s.toByteArray(Charsets.UTF_8)
+            writeI32(bytes.size)
+            out.write(bytes)
+            out.write(0)
+            return pos
+        }
+        fun writeIntVec(vals: IntArray): Int {
+            align4()
+            val pos = out.size()
+            writeI32(vals.size)
+            vals.forEach(::writeI32)
+            return pos
+        }
+        fun writeFloatVec(vals: FloatArray): Int {
+            align4()
+            val pos = out.size()
+            writeI32(vals.size)
+            vals.forEach { writeI32(java.lang.Float.floatToRawIntBits(it)) }
+            return pos
+        }
+        fun writeLongVec(vals: LongArray): Int {
+            align4()
+            val pos = out.size()
+            writeI32(vals.size)
+            vals.forEach(::writeI64)
+            return pos
+        }
+
+        val patches = mutableListOf<Pair<Int, Int>>() // (offsetFieldPos, targetPos)
+
+        fun writeQuantTable(scale: Float, zp: Long): Int {
+            val scaleVec = writeFloatVec(floatArrayOf(scale))
+            val zpVec = writeLongVec(longArrayOf(zp))
+            align4()
+            val vtPos = out.size()
+            writeU16(12) // vtable size: 4 + 4*2
+            writeU16(12) // table size
+            writeU16(0)  // field 0 (min)
+            writeU16(0)  // field 1 (max)
+            writeU16(4)  // field 2 (scale)
+            writeU16(8)  // field 3 (zero_point)
+            align4()
+            val tblPos = out.size()
+            writeI32(tblPos - vtPos)
+            val sField = out.size(); writeI32(0); patches += sField to scaleVec
+            val zField = out.size(); writeI32(0); patches += zField to zpVec
+            return tblPos
+        }
+
+        fun writeTensorTable(name: String, shape: IntArray, typeByte: Int, quantTbl: Int): Int {
+            val namePos = writeString(name)
+            val shapeVec = writeIntVec(shape)
+            align4()
+            val vtPos = out.size()
+            writeU16(14) // vtable size: 4 + 5*2
+            writeU16(20) // table size
+            writeU16(4)  // field 0: shape
+            writeU16(8)  // field 1: type (uint8)
+            writeU16(0)  // field 2: buffer
+            writeU16(12) // field 3: name
+            writeU16(16) // field 4: quantization
+            align4()
+            val tblPos = out.size()
+            writeI32(tblPos - vtPos)
+            val shField = out.size(); writeI32(0); patches += shField to shapeVec
+            out.write(typeByte); out.write(0); out.write(0); out.write(0)
+            val nmField = out.size(); writeI32(0); patches += nmField to namePos
+            val qField = out.size(); writeI32(0); patches += qField to quantTbl
+            return tblPos
+        }
+
+        val qIn = writeQuantTable(0.003921569f, -128L)
+        val tIn = writeTensorTable("images", intArrayOf(1, 416, 416, 3), 9 /* INT8 */, qIn)
+        val qOut = writeQuantTable(0.008f, -120L)
+        val tOut = writeTensorTable("output0", intArrayOf(1, 84, 3549), 9 /* INT8 */, qOut)
+
+        // SubGraph vectors
+        align4()
+        val tensorsVec = out.size()
+        writeI32(2)
+        val t0Field = out.size(); writeI32(0); patches += t0Field to tIn
+        val t1Field = out.size(); writeI32(0); patches += t1Field to tOut
+        val inputsVec = writeIntVec(intArrayOf(0))
+        val outputsVec = writeIntVec(intArrayOf(1))
+
+        align4()
+        val sgVt = out.size()
+        writeU16(10) // 4 + 3*2
+        writeU16(16)
+        writeU16(4)  // field 0: tensors
+        writeU16(8)  // field 1: inputs
+        writeU16(12) // field 2: outputs
+        align4()
+        val sgTbl = out.size()
+        writeI32(sgTbl - sgVt)
+        val fTen = out.size(); writeI32(0); patches += fTen to tensorsVec
+        val fInp = out.size(); writeI32(0); patches += fInp to inputsVec
+        val fOut = out.size(); writeI32(0); patches += fOut to outputsVec
+
+        // Model subgraphs vector
+        align4()
+        val sgVec = out.size()
+        writeI32(1)
+        val sgSlot = out.size(); writeI32(0); patches += sgSlot to sgTbl
+
+        align4()
+        val mVt = out.size()
+        writeU16(10) // 4 + 3*2
+        writeU16(8)
+        writeU16(0)  // field 0: version
+        writeU16(0)  // field 1: operator_codes
+        writeU16(4)  // field 2: subgraphs
+        align4()
+        val rootPos = out.size()
+        writeI32(rootPos - mVt)
+        val mSgField = out.size(); writeI32(0); patches += mSgField to sgVec
+
+        val bytes = out.toByteArray()
+        patchI32(bytes, 0, rootPos)
+        for ((fieldPos, targetPos) in patches) {
+            patchI32(bytes, fieldPos, targetPos - fieldPos)
+        }
+        return bytes
     }
 }

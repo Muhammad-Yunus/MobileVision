@@ -30,19 +30,23 @@ data class InferenceFrameResult(
     val detections: List<DetectionResult>,
     val analytics: AnalyticsSnapshot,
     val latencyMs: Float,
+    val preprocessMs: Float = 0f,
+    val inferMs: Float = 0f,
+    val decodeMs: Float = 0f,
     val fps: Int,
     val topClassification: String? = null,
     val errorMessage: String? = null,
 )
 
-class OnnxEngineManager {
+class OnnxEngineManager(
+    private val tracker: VisionTrackerAndAnalytics = VisionTrackerAndAnalytics(),
+) {
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
     private val sessionLock = ReentrantReadWriteLock()
     private var activeSession: OrtSession? = null
     private var activeMetadata: OnnxModelMetadata? = null
 
-    private val tracker = VisionTrackerAndAnalytics()
     private val frameTimestampsMs = ArrayDeque<Long>()
 
     fun getCurrentMetadata(): OnnxModelMetadata? = sessionLock.read { activeMetadata }
@@ -227,49 +231,66 @@ class OnnxEngineManager {
         val hasXnnpack = OrtProvider.XNNPACK in available
         val hasQnn = OrtProvider.QNN in available
 
-        val plans = ArrayList<EpPlan>(5)
+        val plans = ArrayList<EpPlan>(6)
         when (settings.executionProvider) {
             ExecutionProviderOption.AUTO -> {
                 if (hasQnn) {
-                    plans.add(EpPlan(EpBackend.QNN_XNNPACK, "QNN HTP + XNNPACK (${threads}T)", hasXnnpack))
+                    plans.add(EpPlan(EpBackend.QNN_XNNPACK, "ORT QNN HTP + XNNPACK", hasXnnpack))
                 }
                 if (hasFp16Nnapi && hasXnnpack) {
-                    plans.add(EpPlan(EpBackend.NNAPI_FP16_XNNPACK, "NNAPI FP16 + XNNPACK (${threads}T)", true))
+                    plans.add(EpPlan(EpBackend.NNAPI_FP16_XNNPACK, "ORT NNAPI FP16 + XNNPACK", true))
                 }
                 if (hasFp16Nnapi) {
-                    plans.add(EpPlan(EpBackend.NNAPI_FP16, "NNAPI FP16 (NPU/GPU)", false))
+                    plans.add(EpPlan(EpBackend.NNAPI_FP16, "ORT NNAPI FP16", false))
                 }
                 if (hasXnnpack) {
-                    plans.add(EpPlan(EpBackend.XNNPACK, "XNNPACK (${threads}T SIMD)", true))
+                    plans.add(EpPlan(EpBackend.XNNPACK, "ORT XNNPACK (${threads}T SIMD)", true))
                 }
-                plans.add(EpPlan(EpBackend.CPU, "Standard CPU (${threads}T)", false))
+                plans.add(EpPlan(EpBackend.CPU, "ORT CPU (${threads}T)", false))
             }
 
-            ExecutionProviderOption.NNAPI_FP16 -> {
+            ExecutionProviderOption.GPU -> {
+                // ONNX Runtime Mobile has no Android OpenCL/Vulkan GPU EP; try NNAPI GPU/NPU then XNNPACK
                 if (hasFp16Nnapi && hasXnnpack) {
-                    plans.add(EpPlan(EpBackend.NNAPI_FP16_XNNPACK, "NNAPI FP16 + XNNPACK (${threads}T)", true))
+                    plans.add(EpPlan(EpBackend.NNAPI_FP16_XNNPACK, "ORT NNAPI FP16 + XNNPACK", true))
                 }
                 if (hasFp16Nnapi) {
-                    plans.add(EpPlan(EpBackend.NNAPI_FP16, "NNAPI FP16 (NPU/GPU)", false))
-                }
-                if (hasNnapi) {
-                    plans.add(EpPlan(EpBackend.NNAPI_BASIC, "NNAPI (NPU/GPU)", false))
+                    plans.add(EpPlan(EpBackend.NNAPI_FP16, "ORT NNAPI FP16", false))
                 }
                 if (hasXnnpack) {
-                    plans.add(EpPlan(EpBackend.XNNPACK, "XNNPACK (NNAPI Fallback)", true))
+                    plans.add(EpPlan(EpBackend.XNNPACK, "ORT XNNPACK (${threads}T • Use .tflite for GPU)", true))
                 }
-                plans.add(EpPlan(EpBackend.CPU, "CPU (NNAPI Fallback)", false))
+                plans.add(EpPlan(EpBackend.CPU, "ORT CPU (${threads}T)", false))
+            }
+
+            ExecutionProviderOption.NPU -> {
+                if (hasQnn) {
+                    plans.add(EpPlan(EpBackend.QNN_XNNPACK, "ORT QNN HTP + XNNPACK", hasXnnpack))
+                }
+                if (hasFp16Nnapi && hasXnnpack) {
+                    plans.add(EpPlan(EpBackend.NNAPI_FP16_XNNPACK, "ORT NNAPI FP16 + XNNPACK", true))
+                }
+                if (hasFp16Nnapi) {
+                    plans.add(EpPlan(EpBackend.NNAPI_FP16, "ORT NNAPI FP16", false))
+                }
+                if (hasNnapi) {
+                    plans.add(EpPlan(EpBackend.NNAPI_BASIC, "ORT NNAPI", false))
+                }
+                if (hasXnnpack) {
+                    plans.add(EpPlan(EpBackend.XNNPACK, "ORT XNNPACK (NPU Fallback)", true))
+                }
+                plans.add(EpPlan(EpBackend.CPU, "ORT CPU (NPU Fallback)", false))
             }
 
             ExecutionProviderOption.XNNPACK -> {
                 if (hasXnnpack) {
-                    plans.add(EpPlan(EpBackend.XNNPACK, "XNNPACK (${threads}T SIMD)", true))
+                    plans.add(EpPlan(EpBackend.XNNPACK, "ORT XNNPACK (${threads}T SIMD)", true))
                 }
-                plans.add(EpPlan(EpBackend.CPU, "Standard CPU (${threads}T)", false))
+                plans.add(EpPlan(EpBackend.CPU, "ORT CPU (${threads}T)", false))
             }
 
             ExecutionProviderOption.CPU -> {
-                plans.add(EpPlan(EpBackend.CPU, "Standard CPU (${threads}T)", false))
+                plans.add(EpPlan(EpBackend.CPU, "ORT CPU (${threads}T)", false))
             }
         }
 
@@ -334,9 +355,10 @@ class OnnxEngineManager {
             addConfigEntry("session.set_denormal_as_zero", "1")
             addConfigEntry("session.dynamic_block_base", "4")
             if (useXnnpackThreadPool) {
-                // Prevent thread-pool contention & thermal spin-lock overhead when XNNPACK owns compute threads
+                // Sleep idle ORT workers instead of spinning while keeping multi-threaded execution
+                // for non-XNNPACK YOLO ops (SiLU/Sigmoid/Mul/Concat/Split/Resize)
                 addConfigEntry("session.intra_op.allow_spinning", "0")
-                setIntraOpNumThreads(1)
+                setIntraOpNumThreads(threads)
             } else {
                 setIntraOpNumThreads(threads)
             }
@@ -369,10 +391,14 @@ class OnnxEngineManager {
             isNchw = meta.isNchw,
             isFloatInput = meta.isFloatInput,
             isFloat16Input = meta.isFloat16Input,
+            isSignedInt8Input = meta.isSignedInt8Input,
+            quantScale = meta.inputQuantScale,
+            quantZeroPoint = meta.inputQuantZeroPoint,
             bgrOrder = meta.bgrOrder,
             mean = meta.normalizeMean,
             std = meta.normalizeStd,
         )
+        val prepMs = (System.nanoTime() - startNs) / 1_000_000f
         return runPreparedInference(
             prepared = prepared,
             activeTask = activeTask,
@@ -382,6 +408,7 @@ class OnnxEngineManager {
             enrolledFaces = enrolledFaces,
             isLiveStream = isLiveStream,
             pipelineStartNs = startNs,
+            preprocessMs = prepMs,
             faceBitmapSupplier = { bitmap },
         )
     }
@@ -400,6 +427,7 @@ class OnnxEngineManager {
         enrolledFaces: List<FaceEnrollment>,
         isLiveStream: Boolean,
         pipelineStartNs: Long = System.nanoTime(),
+        preprocessMs: Float = 0f,
         faceBitmapSupplier: (() -> Bitmap?)? = null,
     ): InferenceFrameResult {
         return sessionLock.read {
@@ -411,11 +439,12 @@ class OnnxEngineManager {
                     analytics = AnalyticsSnapshot(),
                     latencyMs = 0f,
                     fps = 0,
-                    errorMessage = "No ONNX model loaded. Load a .onnx file in Models tab.",
+                    errorMessage = "No ONNX model loaded. Load a .onnx or .tflite file in Models tab.",
                 )
             }
 
             try {
+                val inferStartNs = System.nanoTime()
                 val inputTensor = when (prepared) {
                     is PreparedTensorData.FloatTensorData ->
                         OnnxTensor.createTensor(env, prepared.buffer, prepared.shape)
@@ -425,20 +454,23 @@ class OnnxEngineManager {
                         OnnxTensor.createTensor(env, prepared.buffer, prepared.shape, OnnxJavaType.UINT8)
                 }
 
-                val decoded = inputTensor.use { tensor ->
+                val rawTensors = inputTensor.use { tensor ->
                     session.run(mapOf(meta.inputTensorName to tensor)).use { ortResult ->
-                        val rawTensors = TaskOutputDecoders.extractTensors(ortResult)
-                        TaskOutputDecoders.decode(
-                            tensors = rawTensors,
-                            metadata = meta,
-                            activeTask = activeTask,
-                            transform = prepared.transform,
-                            confThreshold = settings.confidenceThreshold,
-                            iouThreshold = settings.iouThreshold,
-                            enrolledFaces = enrolledFaces,
-                        )
+                        TaskOutputDecoders.extractTensors(ortResult)
                     }
                 }
+                val inferMs = (System.nanoTime() - inferStartNs) / 1_000_000f
+
+                val decodeStartNs = System.nanoTime()
+                val decoded = TaskOutputDecoders.decode(
+                    tensors = rawTensors,
+                    metadata = meta,
+                    activeTask = activeTask,
+                    transform = prepared.transform,
+                    confThreshold = settings.confidenceThreshold,
+                    iouThreshold = settings.iouThreshold,
+                    enrolledFaces = enrolledFaces,
+                )
 
                 // Materialize crop bitmap only if Face Recognition has detections lacking ONNX embeddings
                 val faceEnriched = if (activeTask == VisionTaskMode.FACE_RECOGNITION &&
@@ -480,6 +512,7 @@ class OnnxEngineManager {
                     nowMs = nowMs,
                     enableTracking = useTracking,
                 )
+                val decodeMs = (System.nanoTime() - decodeStartNs) / 1_000_000f
 
                 val elapsedMs = (System.nanoTime() - pipelineStartNs) / 1_000_000f
                 val fps = recordFrameAndGetFps(nowMs)
@@ -488,6 +521,9 @@ class OnnxEngineManager {
                     detections = trackedDetections,
                     analytics = analytics,
                     latencyMs = elapsedMs,
+                    preprocessMs = preprocessMs,
+                    inferMs = inferMs,
+                    decodeMs = decodeMs,
                     fps = fps,
                     topClassification = decoded.topClassification,
                     errorMessage = null,

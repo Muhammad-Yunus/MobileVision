@@ -39,12 +39,17 @@ class ModelRepository(private val context: Context) {
         File(facesDir, "gallery.json")
     }
 
+    private fun isSupportedModelName(fileName: String): Boolean {
+        val lower = fileName.lowercase()
+        return lower.endsWith(".onnx") || lower.endsWith(".tflite") || lower.endsWith(".lite")
+    }
+
     fun syncBundledAssetModels(): List<RecentModelEntry> {
         val assetModels = runCatching { context.assets.list("models")?.toList().orEmpty() }
             .getOrDefault(emptyList())
 
         for (fileName in assetModels) {
-            if (fileName.endsWith(".onnx", ignoreCase = true) ||
+            if (isSupportedModelName(fileName) ||
                 fileName.endsWith(".json", ignoreCase = true) ||
                 fileName.endsWith(".txt", ignoreCase = true)
             ) {
@@ -70,26 +75,31 @@ class ModelRepository(private val context: Context) {
             emptyList()
         }.filter { File(it.filePath).exists() }.toMutableList()
 
-        // Also discover any .onnx files placed directly into filesDir/models/ (e.g. via ADB / Device Explorer)
-        val discoveredFiles = modelsDir.listFiles { f -> f.isFile && f.extension.equals("onnx", ignoreCase = true) }
+        // Also discover any .onnx / .tflite models placed directly into filesDir/models/
+        val discoveredFiles = modelsDir.listFiles { f -> f.isFile && isSupportedModelName(f.name) }
             .orEmpty()
-        for (onnxFile in discoveredFiles) {
-            if (persisted.none { it.filePath == onnxFile.absolutePath }) {
-                val base = onnxFile.nameWithoutExtension
+        for (modelFile in discoveredFiles) {
+            if (persisted.none { it.filePath == modelFile.absolutePath }) {
+                val base = modelFile.nameWithoutExtension
                 val companionJson = File(modelsDir, "$base.json").takeIf { it.exists() }
                     ?: File(modelsDir, "${base}_manifest.json").takeIf { it.exists() }
                 val companionTxt = File(modelsDir, "$base.txt").takeIf { it.exists() }
                     ?: File(modelsDir, "labels.txt").takeIf { it.exists() }
+                val runtimeTag = if (modelFile.extension.equals("onnx", ignoreCase = true)) {
+                    "Local ONNX"
+                } else {
+                    "Local LiteRT"
+                }
 
                 persisted.add(
                     RecentModelEntry(
-                        id = onnxFile.name,
-                        fileName = onnxFile.name,
-                        filePath = onnxFile.absolutePath,
+                        id = modelFile.name,
+                        fileName = modelFile.name,
+                        filePath = modelFile.absolutePath,
                         manifestPath = companionJson?.absolutePath,
                         labelsPath = companionTxt?.absolutePath,
-                        summaryText = "${onnxFile.length() / 1024} KB • Local ONNX",
-                        lastUsedEpochMs = onnxFile.lastModified(),
+                        summaryText = "${modelFile.length() / 1024} KB • $runtimeTag",
+                        lastUsedEpochMs = modelFile.lastModified(),
                     )
                 )
             }
@@ -101,11 +111,13 @@ class ModelRepository(private val context: Context) {
     }
 
     fun importOnnxFileFromUri(uri: Uri): Result<RecentModelEntry> = runCatching {
-        val originalName = queryDisplayName(uri) ?: "model_${System.currentTimeMillis()}.onnx"
-        if (originalName.contains('.') && !originalName.endsWith(".onnx", ignoreCase = true)) {
-            throw IllegalArgumentException("Unsupported file '$originalName'. Select a .onnx model file.")
+        val originalName = queryDisplayName(uri) ?: "model_${System.currentTimeMillis()}.tflite"
+        if (originalName.contains('.') && !isSupportedModelName(originalName)) {
+            throw IllegalArgumentException(
+                "Unsupported file '$originalName'. Select a .tflite or .onnx model file."
+            )
         }
-        val safeName = if (originalName.endsWith(".onnx", ignoreCase = true)) {
+        val safeName = if (isSupportedModelName(originalName)) {
             originalName
         } else {
             "$originalName.onnx"
@@ -115,17 +127,23 @@ class ModelRepository(private val context: Context) {
             FileOutputStream(destFile).use { output ->
                 input.copyTo(output)
             }
-        } ?: throw IllegalStateException("Unable to read selected ONNX file.")
+        } ?: throw IllegalStateException("Unable to read selected model file.")
 
         if (destFile.length() == 0L) {
             destFile.delete()
-            throw IllegalStateException("Selected ONNX file is empty.")
+            throw IllegalStateException("Selected model file is empty.")
         }
 
         val base = destFile.nameWithoutExtension
         val manifestFile = File(modelsDir, "$base.json").takeIf { it.exists() }
+            ?: File(modelsDir, "${base}_manifest.json").takeIf { it.exists() }
         val labelsFile = File(modelsDir, "$base.txt").takeIf { it.exists() }
             ?: File(modelsDir, "labels.txt").takeIf { it.exists() }
+        val runtimeTag = if (destFile.extension.equals("onnx", ignoreCase = true)) {
+            "Imported ONNX"
+        } else {
+            "Imported LiteRT"
+        }
 
         val entry = RecentModelEntry(
             id = safeName,
@@ -133,7 +151,7 @@ class ModelRepository(private val context: Context) {
             filePath = destFile.absolutePath,
             manifestPath = manifestFile?.absolutePath,
             labelsPath = labelsFile?.absolutePath,
-            summaryText = "${destFile.length() / 1024} KB • Imported",
+            summaryText = "${destFile.length() / 1024} KB • $runtimeTag",
             lastUsedEpochMs = System.currentTimeMillis(),
         )
         upsertRecentModel(entry)

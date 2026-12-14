@@ -3,11 +3,13 @@ package com.example.engine
 import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtSession
+import com.google.ai.edge.litert.TensorBuffer
 import com.example.model.DetectionResult
 import com.example.model.FaceEnrollment
 import com.example.model.KeypointResult
 import com.example.model.NormalizedBox
 import com.example.model.OnnxModelMetadata
+import com.example.model.TensorSpec
 import com.example.model.VisionTaskMode
 import kotlin.math.exp
 import kotlin.math.max
@@ -123,6 +125,58 @@ object TaskOutputDecoders {
             }
             list.add(RawTensor(entry.key, shape, data))
             idx++
+        }
+        return list
+    }
+
+    fun extractLiteRtTensors(
+        outputs: List<TensorBuffer>,
+        outputSpecs: List<TensorSpec>,
+    ): List<RawTensor> {
+        val scratch = outputScratch.get()!!
+        val list = ArrayList<RawTensor>(outputs.size)
+        for (i in outputs.indices) {
+            val buffer = outputs[i]
+            val spec = outputSpecs.getOrNull(i)
+            val shape = spec?.shape ?: longArrayOf()
+            val name = spec?.name ?: "output_$i"
+            val typeName = spec?.dataType ?: "FLOAT"
+            val data = when (typeName) {
+                "INT8" -> {
+                    val raw = buffer.readInt8()
+                    val scale = spec?.quantScale ?: 1f
+                    val zp = spec?.quantZeroPoint ?: 0
+                    scratch.obtainBuffer(i, raw.size).also { out ->
+                        for (k in raw.indices) {
+                            out[k] = (raw[k].toInt() - zp) * scale
+                        }
+                    }
+                }
+                "UINT8" -> {
+                    val raw = buffer.readInt8()
+                    val scale = spec?.quantScale ?: 1f
+                    val zp = spec?.quantZeroPoint ?: 0
+                    scratch.obtainBuffer(i, raw.size).also { out ->
+                        for (k in raw.indices) {
+                            out[k] = ((raw[k].toInt() and 0xFF) - zp) * scale
+                        }
+                    }
+                }
+                "INT32" -> {
+                    val raw = buffer.readInt()
+                    scratch.obtainBuffer(i, raw.size).also { out ->
+                        for (k in raw.indices) out[k] = raw[k].toFloat()
+                    }
+                }
+                "INT64" -> {
+                    val raw = buffer.readLong()
+                    scratch.obtainBuffer(i, raw.size).also { out ->
+                        for (k in raw.indices) out[k] = raw[k].toFloat()
+                    }
+                }
+                else -> buffer.readFloat()
+            }
+            list.add(RawTensor(name, shape, data))
         }
         return list
     }

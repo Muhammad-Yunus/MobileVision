@@ -79,7 +79,7 @@ class SettingsRepository(private val context: Context) {
         fun parseExecutionProvider(raw: String?): ExecutionProviderOption = when (raw) {
             null -> ExecutionProviderOption.AUTO
             "CPU_XNNPACK" -> ExecutionProviderOption.XNNPACK
-            "NNAPI" -> ExecutionProviderOption.NNAPI_FP16
+            "NNAPI", "NNAPI_FP16" -> ExecutionProviderOption.NPU
             else -> runCatching { ExecutionProviderOption.valueOf(raw) }
                 .getOrDefault(ExecutionProviderOption.AUTO)
         }

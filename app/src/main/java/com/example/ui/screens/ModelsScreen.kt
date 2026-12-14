@@ -63,6 +63,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.sp
+import com.example.model.ModelRuntimeType
 import com.example.model.OnnxModelMetadata
 import com.example.model.RecentModelEntry
 import com.example.model.VisionTaskMode
@@ -73,6 +84,7 @@ import com.example.ui.components.StatusPillBadge
 import com.example.ui.components.VisionScreenBackdrop
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MonoMetricStyle
+import com.example.ui.theme.VisionBorder
 import com.example.ui.theme.VisionBorderBright
 import com.example.ui.theme.VisionCyan
 import com.example.ui.theme.VisionEmerald
@@ -96,6 +108,7 @@ fun ModelsScreen(
     modifier: Modifier = Modifier,
 ) {
     var showHotSwapSheet by remember { mutableStateOf(false) }
+    var showConvertSheet by remember { mutableStateOf(false) }
 
     val onnxPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -151,7 +164,7 @@ fun ModelsScreen(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "Dynamic ONNX Engine • On-Device CV",
+                            text = "Dual-Engine Runtime • LiteRT 2.3 & ORT 1.24",
                             style = MaterialTheme.typography.bodyMedium,
                             color = VisionTextSecondary,
                         )
@@ -174,6 +187,7 @@ fun ModelsScreen(
                     ActiveModelCard(
                         activeModel = state.activeModel,
                         onHotSwapClick = { showHotSwapSheet = true },
+                        onOpenConvertStudio = { showConvertSheet = true },
                     )
                 }
 
@@ -218,7 +232,7 @@ fun ModelsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        SectionOverline(text = "RECENT MODELS (ONNX)")
+                        SectionOverline(text = "RECENT MODELS (.TFLITE / .ONNX)")
                         IosGlassSurface(
                             shape = RoundedCornerShape(10.dp),
                             baseAlpha = 0.18f,
@@ -235,13 +249,13 @@ fun ModelsScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Add,
-                                    contentDescription = "Import ONNX model",
+                                    contentDescription = "Import LiteRT or ONNX model",
                                     tint = VisionCyan,
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "Import .onnx",
+                                    text = "Import Model",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = VisionCyan,
                                 )
@@ -286,12 +300,12 @@ fun ModelsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = "Hot-Swap ONNX Model",
+                    text = "Hot-Swap Vision Model",
                     style = MaterialTheme.typography.titleLarge,
                     color = VisionTextPrimary,
                 )
                 Text(
-                    text = "Load a local .onnx model or attach a .json manifest / .txt labels file without restarting CameraX.",
+                    text = "Load a local .tflite (LiteRT GPU/NPU) or .onnx model, or attach a .json manifest / .txt labels file without restarting CameraX.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = VisionTextSecondary,
                 )
@@ -309,7 +323,7 @@ fun ModelsScreen(
                 ) {
                     Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Load .onnx File from Device", fontWeight = FontWeight.SemiBold)
+                    Text("Load .tflite or .onnx File", fontWeight = FontWeight.SemiBold)
                 }
                 OutlinedButton(
                     onClick = { manifestPickerLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
@@ -346,12 +360,22 @@ fun ModelsScreen(
             }
         }
     }
+    if (showConvertSheet) {
+        ConvertAndOptimizeModalSheet(
+            onDismiss = { showConvertSheet = false },
+            onOpenImport = {
+                showConvertSheet = false
+                onnxPickerLauncher.launch(arrayOf("*/*"))
+            },
+        )
+    }
 }
 
 @Composable
 private fun ActiveModelCard(
     activeModel: OnnxModelMetadata?,
     onHotSwapClick: () -> Unit,
+    onOpenConvertStudio: () -> Unit,
 ) {
     IosGlassSurface(
         modifier = Modifier.fillMaxWidth(),
@@ -365,25 +389,45 @@ private fun ActiveModelCard(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = "ACTIVE MODEL:",
-                style = MaterialTheme.typography.labelMedium,
-                color = VisionTextMuted,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "ACTIVE MODEL:",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = VisionTextMuted,
+                )
+                if (activeModel != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(VisionCyan.copy(alpha = 0.18f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = activeModel.runtimeType.engineName,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = VisionCyan,
+                        )
+                    }
+                }
+            }
 
             if (activeModel == null) {
                 Text(
-                    text = "No ONNX Model Loaded",
+                    text = "No Vision Model Loaded",
                     style = MaterialTheme.typography.titleLarge,
                     color = VisionTextPrimary,
                 )
                 Text(
-                    text = "Import any .onnx model (YOLO, UltraFace, MobileNet, Pose) to start real-time local inference.",
+                    text = "Import any .tflite (GPU/NPU LiteRT) or .onnx model (YOLO, UltraFace, MobileNet, Pose) to start local inference.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = VisionTextSecondary,
                 )
                 StatusPillBadge(
-                    text = "Awaiting .onnx Model",
+                    text = "Awaiting .tflite / .onnx Model",
                     isPositive = false,
                 )
             } else {
@@ -469,6 +513,21 @@ private fun ActiveModelCard(
                         color = VisionTextPrimary,
                     )
                 }
+            }
+
+            OutlinedButton(
+                onClick = onOpenConvertStudio,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("btn_convert_studio"),
+                border = BorderStroke(1.dp, VisionEmerald.copy(alpha = 0.65f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = VisionEmerald),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Convert, Prune & Quantize (.pt / .onnx)", fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -631,12 +690,12 @@ private fun EmptyModelsCard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = "No .onnx files found in local storage",
+                text = "No .tflite or .onnx files found in local storage",
                 style = MaterialTheme.typography.titleMedium,
                 color = VisionTextPrimary,
             )
             Text(
-                text = "Tap Import .onnx above to load a YOLOv8/v11, UltraFace, MobileNet, or Pose ONNX model, or place models + optional .json manifest / .txt labels in:",
+                text = "Tap Import Model above to load a LiteRT (.tflite GPU/NPU) or ONNX (.onnx) model, or optimize with tools/convert_model.py:",
                 style = MaterialTheme.typography.bodySmall,
                 color = VisionTextSecondary,
             )
@@ -651,22 +710,302 @@ private fun EmptyModelsCard(
             ) {
                 OutlinedButton(
                     onClick = onImportOnnx,
-                    modifier = Modifier.weight(1f).height(44.dp),
+                    modifier = Modifier.weight(1f).height(48.dp),
                     border = BorderStroke(1.dp, VisionEmerald.copy(alpha = 0.6f)),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = VisionEmerald),
                     shape = RoundedCornerShape(12.dp),
                 ) {
-                    Text("Import .onnx", style = MaterialTheme.typography.labelLarge)
+                    Text("Import Model", style = MaterialTheme.typography.labelLarge)
                 }
                 OutlinedButton(
                     onClick = onImportManifest,
-                    modifier = Modifier.weight(1f).height(44.dp),
+                    modifier = Modifier.weight(1f).height(48.dp),
                     border = BorderStroke(1.dp, VisionBorderBright),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = VisionTextSecondary),
                     shape = RoundedCornerShape(12.dp),
                 ) {
                     Text("Attach JSON/TXT", style = MaterialTheme.typography.labelLarge)
                 }
+            }
+        }
+    }
+}
+
+private enum class ConvertTargetPreset(
+    val cliFlag: String,
+    val label: String,
+    val subtitle: String,
+    val runtime: ModelRuntimeType,
+) {
+    LITERT_GPU_FP16("litert_gpu_fp16", "GPU FP16 (.tflite)", "OpenCL/GL • Best FPS", ModelRuntimeType.LITERT),
+    LITERT_NPU_INT8("litert_npu_int8", "NPU INT8 (.tflite)", "Full-INT8 Calibrated", ModelRuntimeType.LITERT),
+    LITERT_XNNPACK("litert_cpu_xnnpack", "NEON SIMD (.tflite)", "ARM XNNPACK Cache", ModelRuntimeType.LITERT),
+    ONNX_INT8("onnx_int8", "ONNX INT8 (.onnx)", "ORT QDQ Static INT8", ModelRuntimeType.ONNX_RUNTIME),
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ConvertAndOptimizeModalSheet(
+    onDismiss: () -> Unit,
+    onOpenImport: () -> Unit,
+) {
+    val clipboardManager = LocalClipboardManager.current
+    var sourceIsPt by remember { mutableStateOf(true) }
+    var target by remember { mutableStateOf(ConvertTargetPreset.LITERT_GPU_FP16) }
+    var imgsz by remember { mutableStateOf(416) }
+    var prunePct by remember { mutableStateOf(25) }
+    var copiedFeedback by remember { mutableStateOf(false) }
+
+    val inputName = if (sourceIsPt) "yolo11n.pt" else "yolo11n.onnx"
+    val effectivePrune = if (sourceIsPt) prunePct else 0
+    val command = buildString {
+        append("python tools/convert_model.py --input $inputName --target ${target.cliFlag} --imgsz $imgsz")
+        if (effectivePrune > 0) {
+            append(" --prune ${"%.2f".format(effectivePrune / 100f)} --prune-method structured")
+        }
+        if (target == ConvertTargetPreset.LITERT_NPU_INT8 || target == ConvertTargetPreset.ONNX_INT8) {
+            append(" --calib-dir ./calib_images")
+        }
+    }
+
+    val estimatedSpeedup = when (target) {
+        ConvertTargetPreset.LITERT_GPU_FP16 -> when (imgsz) {
+            320 -> "Est. ~28–45 FPS (4x fewer FLOPs + GPU OpenCL FP16)"
+            416 -> "Est. ~18–30 FPS (2.4x fewer FLOPs + GPU OpenCL FP16)"
+            else -> "Est. ~12–18 FPS (GPU OpenCL FP16)"
+        }
+        ConvertTargetPreset.LITERT_NPU_INT8 -> when (imgsz) {
+            320 -> "Est. ~30–50 FPS (4x INT8 size + NPU/NEON dotprod)"
+            416 -> "Est. ~18–32 FPS (Full-INT8 + NPU/NEON dotprod)"
+            else -> "Est. ~12–20 FPS (Full-INT8 NPU/NEON)"
+        }
+        ConvertTargetPreset.LITERT_XNNPACK -> "Est. ~10–18 FPS (XNNPACK NEON + weight cache)"
+        ConvertTargetPreset.ONNX_INT8 -> "Est. ~8–14 FPS (ORT QDQ INT8 + multi-thread XNNPACK)"
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = VisionSurface.copy(alpha = 0.97f),
+        contentColor = VisionTextPrimary,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, tint = VisionEmerald)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Convert, Prune & Quantize Studio",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = VisionTextPrimary,
+                )
+            }
+            Text(
+                text = "Optimize YOLO11n / YOLOv8n for Mobile GPU (OpenCL FP16), NPU (INT8), or NEON SIMD, then import the emitted .tflite/.onnx + .json manifest.",
+                style = MaterialTheme.typography.bodySmall,
+                color = VisionTextSecondary,
+            )
+
+            SectionOverline("1. SOURCE MODEL FORMAT")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf(true to "PyTorch (.pt) + Pruning", false to "Existing (.onnx)").forEach { (isPt, label) ->
+                    val selected = sourceIsPt == isPt
+                    StudioOptionChip(
+                        title = label,
+                        selected = selected,
+                        onClick = {
+                            sourceIsPt = isPt
+                            copiedFeedback = false
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            SectionOverline("2. HARDWARE ACCELERATOR & QUANTIZATION")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                ConvertTargetPreset.entries.chunked(2).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        row.forEach { item ->
+                            StudioOptionChip(
+                                title = item.label,
+                                subtitle = item.subtitle,
+                                selected = target == item,
+                                onClick = {
+                                    target = item
+                                    copiedFeedback = false
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            SectionOverline("3. INPUT RESOLUTION & BACKBONE PRUNING")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf(320, 416, 640).forEach { sz ->
+                    StudioOptionChip(
+                        title = "${sz}x$sz",
+                        selected = imgsz == sz,
+                        onClick = {
+                            imgsz = sz
+                            copiedFeedback = false
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            if (sourceIsPt) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(0, 20, 35, 50).forEach { pct ->
+                        StudioOptionChip(
+                            title = if (pct == 0) "0% Prune" else "-$pct% L2",
+                            selected = prunePct == pct,
+                            onClick = {
+                                prunePct = pct
+                                copiedFeedback = false
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text = "Note: Structured Conv2d pruning + BN recalibration requires .pt source; .onnx converts directly to target quantization.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = VisionTextMuted,
+                )
+            }
+
+            IosGlassSurface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                baseAlpha = 0.18f,
+                accentBorderColor = VisionEmerald,
+                elevation = 2.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Rounded.Speed, contentDescription = null, tint = VisionEmerald, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = estimatedSpeedup,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = VisionEmerald,
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.Black.copy(alpha = 0.30f))
+                    .border(1.dp, VisionBorder, RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+            ) {
+                Text(
+                    text = command,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 11.sp,
+                    ),
+                    color = VisionCyan,
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(
+                    onClick = {
+                        clipboardManager.setText(AnnotatedString(command))
+                        copiedFeedback = true
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("btn_copy_convert_cmd"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = VisionSkyButton,
+                        contentColor = Color.White,
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (copiedFeedback) "Command Copied!" else "Copy CLI Command", fontWeight = FontWeight.SemiBold)
+                }
+
+                OutlinedButton(
+                    onClick = onOpenImport,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("btn_import_after_convert"),
+                    border = BorderStroke(1.dp, VisionCyan.copy(alpha = 0.7f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = VisionCyan),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Import Result", fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+        }
+    }
+}
+
+@Composable
+private fun StudioOptionChip(
+    title: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+) {
+    IosGlassSurface(
+        modifier = modifier
+            .height(if (subtitle != null) 56.dp else 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        baseAlpha = if (selected) 0.28f else 0.12f,
+        tintColor = if (selected) VisionSkyButton else null,
+        accentBorderColor = if (selected) VisionCyan else null,
+        elevation = if (selected) 4.dp else 1.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.Start,
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = if (selected) VisionTextPrimary else VisionTextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (selected) VisionCyan else VisionTextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

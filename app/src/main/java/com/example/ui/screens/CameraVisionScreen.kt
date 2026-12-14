@@ -34,6 +34,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ShowChart
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CameraAlt
@@ -42,7 +43,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material.icons.rounded.ShowChart
 import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material.icons.rounded.TrackChanges
 import androidx.compose.material3.AlertDialog
@@ -213,6 +213,7 @@ fun CameraVisionScreen(
                 LiveCameraHeaderCard(
                     title = state.activeTaskMode.title,
                     modelFileName = state.activeModel?.fileName,
+                    runtimeBadge = state.activeModel?.runtimeType?.badge,
                     inputSourceMode = state.inputSourceMode,
                     overlayState = overlayState,
                 )
@@ -315,7 +316,10 @@ fun CameraVisionScreen(
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        LiveDetectionMetricsRow(overlayState = overlayState)
+                        LiveDetectionMetricsRow(
+                            overlayState = overlayState,
+                            acceleratorLabel = state.activeModel?.acceleratorLabel ?: state.settings.executionProvider.label,
+                        )
 
                         val activeLabels = state.activeModel?.labels.orEmpty()
                         if (activeLabels.isNotEmpty() && activeLabels.size <= 5) {
@@ -409,6 +413,7 @@ fun CameraVisionScreen(
 private fun LiveCameraHeaderCard(
     title: String,
     modelFileName: String?,
+    runtimeBadge: String?,
     inputSourceMode: InputSourceMode,
     overlayState: StateFlow<VisionOverlayState>,
 ) {
@@ -419,6 +424,7 @@ private fun LiveCameraHeaderCard(
         fps = overlay.fps,
         latencyMs = overlay.latencyMs,
         inputSourceMode = inputSourceMode,
+        runtimeBadge = runtimeBadge,
     )
 }
 
@@ -470,24 +476,34 @@ private fun LiveTopClassificationBanner(
 @Composable
 private fun LiveDetectionMetricsRow(
     overlayState: StateFlow<VisionOverlayState>,
+    acceleratorLabel: String,
 ) {
     val overlay by overlayState.collectAsStateWithLifecycle()
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "FPS: ${overlay.fps} • ${"%.1f".format(overlay.latencyMs)}ms",
+                style = MonoMetricStyle,
+                color = VisionTextPrimary,
+                maxLines = 1,
+            )
+            Text(
+                text = "Detections: ${overlay.detectionCount}",
+                style = MonoMetricStyle,
+                color = if (overlay.detectionCount > 0) VisionEmerald else VisionTextSecondary,
+                maxLines = 1,
+            )
+        }
         Text(
-            text = "FPS: ${overlay.fps} • ${"%.1f".format(overlay.latencyMs)}ms",
-            style = MonoMetricStyle,
-            color = VisionTextPrimary,
+            text = "Prep ${"%.1f".format(overlay.preprocessMs)}ms • Infer ${"%.1f".format(overlay.inferMs)}ms • Dec ${"%.1f".format(overlay.decodeMs)}ms • $acceleratorLabel",
+            style = MaterialTheme.typography.labelSmall,
+            color = VisionCyan,
             maxLines = 1,
-        )
-        Text(
-            text = "Detections: ${overlay.detectionCount}",
-            style = MonoMetricStyle,
-            color = if (overlay.detectionCount > 0) VisionEmerald else VisionTextSecondary,
-            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -617,7 +633,7 @@ private fun ModeSwitcherRow(
         VisionTaskMode.OBJECT_DETECTION to Icons.Rounded.CenterFocusStrong,
         VisionTaskMode.FACE_RECOGNITION to Icons.Rounded.Face,
         VisionTaskMode.TRACKING to Icons.Rounded.TrackChanges,
-        VisionTaskMode.LINE_CROSSING to Icons.Rounded.ShowChart,
+        VisionTaskMode.LINE_CROSSING to Icons.AutoMirrored.Rounded.ShowChart,
         VisionTaskMode.STATIC_COUNTING to Icons.Rounded.Tag,
         VisionTaskMode.POSE_ESTIMATION to Icons.Rounded.AccessibilityNew,
         VisionTaskMode.CLASSIFICATION to Icons.Rounded.Hub,
@@ -713,7 +729,7 @@ private fun CameraPermissionPrompt(
                 color = VisionTextPrimary,
             )
             Text(
-                text = "Grant Camera permission for real-time CameraX ONNX inference, or pick a photo from gallery for static analysis.",
+                text = "Grant Camera permission for real-time CameraX LiteRT / ONNX inference, or pick a photo from gallery for static analysis.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = VisionTextSecondary,
             )

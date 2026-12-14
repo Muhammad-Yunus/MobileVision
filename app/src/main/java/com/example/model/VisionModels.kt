@@ -20,14 +20,20 @@ enum class InputSourceMode {
     STATIC_IMAGE,
 }
 
+enum class ModelRuntimeType(val badge: String, val engineName: String) {
+    ONNX_RUNTIME("ONNX", "ONNX Runtime 1.24"),
+    LITERT("LiteRT", "LiteRT 2.3 GPU/NPU"),
+}
+
 enum class ExecutionProviderOption(
     val label: String,
     val subtitle: String,
 ) {
-    AUTO("Auto (Best EP)", "NNAPI FP16 + XNNPACK fallback"),
-    NNAPI_FP16("NNAPI FP16", "Android NPU / GPU delegate"),
-    XNNPACK("XNNPACK SIMD", "ARM NEON / KleidiAI kernels"),
-    CPU("Standard CPU", "Baseline ORT CPU threads"),
+    AUTO("Auto (Best HW)", "GPU FP16 -> NPU -> NEON"),
+    GPU("GPU Delegate", "LiteRT OpenCL / OpenGL FP16"),
+    NPU("NPU / NNAPI", "Hardware NPU / INT8 Delegate"),
+    XNNPACK("NEON XNNPACK", "ARM SIMD + Weight Cache"),
+    CPU("Standard CPU", "Baseline Multi-Thread CPU"),
 }
 
 @Serializable
@@ -62,19 +68,27 @@ data class TensorSpec(
     val name: String,
     val shape: LongArray,
     val dataType: String,
+    val quantScale: Float = 1f,
+    val quantZeroPoint: Int = 0,
 ) {
     fun formattedShape(): String = shape.joinToString("x") { if (it <= 0) "1" else it.toString() }
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is TensorSpec) return false
-        return name == other.name && shape.contentEquals(other.shape) && dataType == other.dataType
+        return name == other.name &&
+            shape.contentEquals(other.shape) &&
+            dataType == other.dataType &&
+            quantScale == other.quantScale &&
+            quantZeroPoint == other.quantZeroPoint
     }
 
     override fun hashCode(): Int {
         var result = name.hashCode()
         result = 31 * result + shape.contentHashCode()
         result = 31 * result + dataType.hashCode()
+        result = 31 * result + quantScale.hashCode()
+        result = 31 * result + quantZeroPoint
         return result
     }
 }
@@ -92,11 +106,15 @@ data class OnnxModelMetadata(
     val isNchw: Boolean,
     val isFloatInput: Boolean,
     val isFloat16Input: Boolean = false,
+    val isSignedInt8Input: Boolean = false,
+    val inputQuantScale: Float = 1f,
+    val inputQuantZeroPoint: Int = 0,
     val bgrOrder: Boolean,
     val normalizeMean: FloatArray,
     val normalizeStd: FloatArray,
     val decoderHint: String,
     val acceleratorLabel: String,
+    val runtimeType: ModelRuntimeType = ModelRuntimeType.ONNX_RUNTIME,
     val manifestValid: Boolean,
     val manifestStatusText: String,
     val labels: List<String>,
@@ -201,6 +219,9 @@ data class AnalyticsSnapshot(
 data class InferenceMetrics(
     val fps: Int = 0,
     val latencyMs: Float = 0f,
+    val preprocessMs: Float = 0f,
+    val inferMs: Float = 0f,
+    val decodeMs: Float = 0f,
     val detectionCount: Int = 0,
     val topClassification: String? = null,
     val providerActive: String = ExecutionProviderOption.AUTO.label,
@@ -213,6 +234,9 @@ data class VisionOverlayState(
     val liveFrameHeight: Int = 480,
     val fps: Int = 0,
     val latencyMs: Float = 0f,
+    val preprocessMs: Float = 0f,
+    val inferMs: Float = 0f,
+    val decodeMs: Float = 0f,
     val detectionCount: Int = 0,
     val topClassification: String? = null,
 )

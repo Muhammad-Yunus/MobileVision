@@ -256,6 +256,7 @@ fun FloatingVisionHeaderCard(
     fps: Int,
     latencyMs: Float?,
     inputSourceMode: InputSourceMode,
+    runtimeBadge: String? = null,
     modifier: Modifier = Modifier,
 ) {
     IosGlassSurface(
@@ -300,9 +301,24 @@ fun FloatingVisionHeaderCard(
                     ),
                     color = badgeColor,
                 )
+                if (!runtimeBadge.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(VisionCyan.copy(alpha = 0.20f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = runtimeBadge,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = VisionCyan,
+                        )
+                    }
+                }
             }
             Spacer(modifier = Modifier.height(3.dp))
-            val modelDisplay = modelFileName ?: "No ONNX Model Loaded"
+            val modelDisplay = modelFileName ?: "No Model Loaded"
             val metricText = if (latencyMs != null && latencyMs > 0f) {
                 "Model: $modelDisplay • $fps FPS | ${"%.1f".format(latencyMs)}ms"
             } else {

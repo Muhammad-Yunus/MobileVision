@@ -11,9 +11,9 @@ import com.example.camera.ImageDecoderUtil
 import com.example.camera.RawCameraFrame
 import com.example.data.ModelRepository
 import com.example.data.SettingsRepository
-import com.example.engine.OnnxEngineManager
 import com.example.engine.PreparedTensorData
 import com.example.engine.TensorPreprocessor
+import com.example.engine.VisionEngineManager
 import com.example.model.AnalyticsSnapshot
 import com.example.model.DetectionResult
 import com.example.model.ExecutionProviderOption
@@ -71,13 +71,14 @@ private class PreparedLivePacket(
     val uprightWidth: Int,
     val uprightHeight: Int,
     val pipelineStartNs: Long,
+    val preprocessMs: Float,
 )
 
 class VisionViewModel(application: Application) : AndroidViewModel(application) {
 
     private val modelRepository = ModelRepository(application)
     private val settingsRepository = SettingsRepository(application)
-    private val engineManager = OnnxEngineManager()
+    private val engineManager = VisionEngineManager(application)
 
     private val preprocessExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "mv-preprocess").apply { priority = Thread.NORM_PRIORITY + 1 }
@@ -138,19 +139,23 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
                 slotIndex = (0..2).first { s -> s != slotInUseByInference && s != readyPacket?.slotIndex }
             }
 
+            val activeMeta = meta ?: continue
             val startNs = System.nanoTime()
             val prepared = runCatching {
                 TensorPreprocessor.prepareFromRawFrame(
                     frame = raw,
                     slotIndex = slotIndex,
-                    targetWidth = meta!!.inputWidth,
-                    targetHeight = meta!!.inputHeight,
-                    isNchw = meta!!.isNchw,
-                    isFloatInput = meta!!.isFloatInput,
-                    isFloat16Input = meta!!.isFloat16Input,
-                    bgrOrder = meta!!.bgrOrder,
-                    mean = meta!!.normalizeMean,
-                    std = meta!!.normalizeStd,
+                    targetWidth = activeMeta.inputWidth,
+                    targetHeight = activeMeta.inputHeight,
+                    isNchw = activeMeta.isNchw,
+                    isFloatInput = activeMeta.isFloatInput,
+                    isFloat16Input = activeMeta.isFloat16Input,
+                    isSignedInt8Input = activeMeta.isSignedInt8Input,
+                    quantScale = activeMeta.inputQuantScale,
+                    quantZeroPoint = activeMeta.inputQuantZeroPoint,
+                    bgrOrder = activeMeta.bgrOrder,
+                    mean = activeMeta.normalizeMean,
+                    std = activeMeta.normalizeStd,
                 )
             }.getOrNull()
 
@@ -158,6 +163,7 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
                 synchronized(pipelineLock) { freeRawFrames.addLast(raw) }
                 continue
             }
+            val prepMs = (System.nanoTime() - startNs) / 1_000_000f
 
             val packet = PreparedLivePacket(
                 slotIndex = slotIndex,
@@ -166,6 +172,7 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
                 uprightWidth = raw.uprightWidth.coerceAtLeast(1),
                 uprightHeight = raw.uprightHeight.coerceAtLeast(1),
                 pipelineStartNs = startNs,
+                preprocessMs = prepMs,
             )
 
             synchronized(pipelineLock) {
@@ -208,6 +215,7 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
                     enrolledFaces = state.enrolledFaces,
                     isLiveStream = true,
                     pipelineStartNs = pkt.pipelineStartNs,
+                    preprocessMs = pkt.preprocessMs,
                     faceBitmapSupplier = { CameraFrameProcessor.rawFrameToUprightBitmap(pkt.raw) },
                 )
 
@@ -218,6 +226,9 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
                     liveFrameHeight = pkt.uprightHeight,
                     fps = frameResult.fps,
                     latencyMs = frameResult.latencyMs,
+                    preprocessMs = frameResult.preprocessMs,
+                    inferMs = frameResult.inferMs,
+                    decodeMs = frameResult.decodeMs,
                     detectionCount = frameResult.detections.size,
                     topClassification = frameResult.topClassification,
                 )
@@ -549,6 +560,9 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
             liveFrameHeight = bitmap.height,
             fps = staticFps,
             latencyMs = result.latencyMs,
+            preprocessMs = result.preprocessMs,
+            inferMs = result.inferMs,
+            decodeMs = result.decodeMs,
             detectionCount = result.detections.size,
             topClassification = result.topClassification,
         )
@@ -560,6 +574,9 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
                 metrics = InferenceMetrics(
                     fps = staticFps,
                     latencyMs = result.latencyMs,
+                    preprocessMs = result.preprocessMs,
+                    inferMs = result.inferMs,
+                    decodeMs = result.decodeMs,
                     detectionCount = result.detections.size,
                     topClassification = result.topClassification,
                     providerActive = current.activeModel?.acceleratorLabel ?: current.settings.executionProvider.label,
@@ -757,8 +774,10 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
-        engineManager.release()
         preprocessExecutor.shutdownNow()
-        inferenceExecutor.shutdownNow()
+        inferenceExecutor.execute {
+            engineManager.release()
+        }
+        inferenceExecutor.shutdown()
     }
 }

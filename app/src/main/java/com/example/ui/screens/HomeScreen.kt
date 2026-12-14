@@ -170,11 +170,11 @@ fun HomeScreen(
                         HomeMenuGlassCard(
                             title = "Models & Swap",
                             subtitle = if (state.recentModels.isEmpty()) {
-                                "Import .onnx & manifest"
+                                "Import .tflite / .onnx"
                             } else {
                                 "${state.recentModels.size} local models ready"
                             },
-                            badgeText = state.activeModel?.precisionLabel ?: "ONNX",
+                            badgeText = state.activeModel?.runtimeType?.badge ?: "DUAL",
                             icon = Icons.Rounded.Layers,
                             accentColor = VisionCyan,
                             testTag = "home_card_models",
@@ -324,7 +324,7 @@ private fun MascotHeroGlassCard(
                             .background(VisionCyan),
                     )
                     Text(
-                        text = "ONNX RUNTIME MOBILE",
+                        text = state.activeModel?.runtimeType?.engineName?.uppercase() ?: "LITERT 2.3 GPU/NPU • ORT 1.24",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = VisionCyan,
                         maxLines = 1,
@@ -343,7 +343,7 @@ private fun MascotHeroGlassCard(
                 Text(
                     text = state.activeModel?.let {
                         "${it.taskMode.title} • ${it.acceleratorLabel}"
-                    } ?: "Import an .onnx model or launch CameraX stream to begin.",
+                    } ?: "Import a .tflite (GPU/NPU) or .onnx model to begin.",
                     style = MaterialTheme.typography.bodySmall,
                     color = VisionTextSecondary,
                     maxLines = 2,
@@ -510,6 +510,15 @@ private fun ActivePipelineSummaryCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (overlay.inferMs > 0f) {
+                    Text(
+                        text = "Prep ${"%.1f".format(overlay.preprocessMs)}ms • Infer ${"%.1f".format(overlay.inferMs)}ms • Dec ${"%.1f".format(overlay.decodeMs)}ms",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VisionCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
