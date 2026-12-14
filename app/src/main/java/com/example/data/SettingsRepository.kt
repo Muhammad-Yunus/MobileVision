@@ -39,7 +39,7 @@ class SettingsRepository(private val context: Context) {
             targetResolutionHeight = prefs[Keys.RES_HEIGHT] ?: 480,
             useFrontCamera = prefs[Keys.USE_FRONT_CAMERA] ?: false,
             showTrajectories = prefs[Keys.SHOW_TRAJECTORIES] ?: true,
-            colabNotebookUrl = prefs[Keys.COLAB_NOTEBOOK_URL] ?: "",
+            colabNotebookUrl = prefs[Keys.COLAB_NOTEBOOK_URL] ?: DEFAULT_COLAB_REPO,
         )
     }
 
@@ -58,7 +58,7 @@ class SettingsRepository(private val context: Context) {
                 targetResolutionHeight = prefs[Keys.RES_HEIGHT] ?: 480,
                 useFrontCamera = prefs[Keys.USE_FRONT_CAMERA] ?: false,
                 showTrajectories = prefs[Keys.SHOW_TRAJECTORIES] ?: true,
-                colabNotebookUrl = prefs[Keys.COLAB_NOTEBOOK_URL] ?: "",
+                colabNotebookUrl = prefs[Keys.COLAB_NOTEBOOK_URL] ?: DEFAULT_COLAB_REPO,
             )
             val updated = transform(current)
             prefs[Keys.EXECUTION_PROVIDER] = updated.executionProvider.name
@@ -80,8 +80,10 @@ class SettingsRepository(private val context: Context) {
     }
 
     companion object {
-        const val COLAB_HOME_URL = "https://colab.research.google.com/"
+        const val DEFAULT_COLAB_REPO = "Muhammad-Yunus/MobileVision"
         const val NOTEBOOK_REPO_PATH = "tools/Mobile_Vision_Model_Converter.ipynb"
+        const val DEFAULT_COLAB_URL =
+            "https://colab.research.google.com/github/$DEFAULT_COLAB_REPO/blob/main/$NOTEBOOK_REPO_PATH"
         private val OWNER_REPO_REGEX = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
         fun parseExecutionProvider(raw: String?): ExecutionProviderOption = when (raw) {
@@ -95,7 +97,7 @@ class SettingsRepository(private val context: Context) {
         fun resolveColabNotebookUrl(rawInput: String?): String {
             val trimmed = rawInput?.trim().orEmpty()
             if (trimmed.isEmpty() || '<' in trimmed || '>' in trimmed) {
-                return COLAB_HOME_URL
+                return DEFAULT_COLAB_URL
             }
             if (OWNER_REPO_REGEX.matches(trimmed)) {
                 return "https://colab.research.google.com/github/$trimmed/blob/main/$NOTEBOOK_REPO_PATH"
@@ -116,7 +118,7 @@ class SettingsRepository(private val context: Context) {
             return if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
                 trimmed
             } else {
-                COLAB_HOME_URL
+                DEFAULT_COLAB_URL
             }
         }
     }

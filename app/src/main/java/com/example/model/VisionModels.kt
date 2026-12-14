@@ -259,5 +259,5 @@ data class RuntimeSettings(
     val targetResolutionHeight: Int = 480,
     val useFrontCamera: Boolean = false,
     val showTrajectories: Boolean = true,
-    val colabNotebookUrl: String = "",
+    val colabNotebookUrl: String = "Muhammad-Yunus/MobileVision",
 )

@@ -34,17 +34,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ShowChart
-import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.CameraAlt
-import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Face
-import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material.icons.rounded.Tag
-import androidx.compose.material.icons.rounded.TrackChanges
+import com.example.ui.theme.VisionIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -247,9 +239,9 @@ fun CameraVisionScreen(
                         ) {
                             Icon(
                                 imageVector = if (state.inputSourceMode == InputSourceMode.STATIC_IMAGE) {
-                                    Icons.Rounded.CameraAlt
+                                    VisionIcons.CameraAlt
                                 } else {
-                                    Icons.Rounded.PhotoLibrary
+                                    VisionIcons.PhotoLibrary
                                 },
                                 contentDescription = null,
                                 tint = VisionCyan,
@@ -630,13 +622,13 @@ private fun ModeSwitcherRow(
     onSelectMode: (VisionTaskMode) -> Unit,
 ) {
     val items = listOf(
-        VisionTaskMode.OBJECT_DETECTION to Icons.Rounded.CenterFocusStrong,
-        VisionTaskMode.FACE_RECOGNITION to Icons.Rounded.Face,
-        VisionTaskMode.TRACKING to Icons.Rounded.TrackChanges,
-        VisionTaskMode.LINE_CROSSING to Icons.AutoMirrored.Rounded.ShowChart,
-        VisionTaskMode.STATIC_COUNTING to Icons.Rounded.Tag,
-        VisionTaskMode.POSE_ESTIMATION to Icons.Rounded.AccessibilityNew,
-        VisionTaskMode.CLASSIFICATION to Icons.Rounded.Hub,
+        VisionTaskMode.OBJECT_DETECTION to VisionIcons.CenterFocusStrong,
+        VisionTaskMode.FACE_RECOGNITION to VisionIcons.Face,
+        VisionTaskMode.TRACKING to VisionIcons.TrackChanges,
+        VisionTaskMode.LINE_CROSSING to VisionIcons.ShowChart,
+        VisionTaskMode.STATIC_COUNTING to VisionIcons.Tag,
+        VisionTaskMode.POSE_ESTIMATION to VisionIcons.AccessibilityNew,
+        VisionTaskMode.CLASSIFICATION to VisionIcons.Hub,
     )
 
     Row(
@@ -718,7 +710,7 @@ private fun CameraPermissionPrompt(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Icon(
-                imageVector = Icons.Rounded.CameraAlt,
+                imageVector = VisionIcons.CameraAlt,
                 contentDescription = null,
                 tint = VisionCyan,
                 modifier = Modifier.size(40.dp),

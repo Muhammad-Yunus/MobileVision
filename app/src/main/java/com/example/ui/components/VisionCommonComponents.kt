@@ -20,15 +20,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Analytics
-import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.rounded.Analytics
-import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -57,6 +51,7 @@ import com.example.ui.theme.VisionCoral
 import com.example.ui.theme.VisionCyan
 import com.example.ui.theme.VisionEmerald
 import com.example.ui.theme.VisionGlassShadow
+import com.example.ui.theme.VisionIcons
 import com.example.ui.theme.VisionTextMuted
 import com.example.ui.theme.VisionTextPrimary
 import com.example.ui.theme.VisionTextSecondary
@@ -68,9 +63,9 @@ enum class VisionTab(
     val testTag: String,
 ) {
     HOME("Home", Icons.Rounded.Home, Icons.Outlined.Home, "tab_home"),
-    MODELS("Models", Icons.Rounded.Layers, Icons.Outlined.Layers, "tab_models"),
-    CAMERA("Camera", Icons.Rounded.CameraAlt, Icons.Outlined.CameraAlt, "tab_camera"),
-    ANALYTICS("Analytics", Icons.Rounded.Analytics, Icons.Outlined.Analytics, "tab_analytics"),
+    MODELS("Models", VisionIcons.Layers, VisionIcons.LayersOutlined, "tab_models"),
+    CAMERA("Camera", VisionIcons.CameraAlt, VisionIcons.CameraAltOutlined, "tab_camera"),
+    ANALYTICS("Analytics", VisionIcons.Analytics, VisionIcons.AnalyticsOutlined, "tab_analytics"),
     SETTINGS("Settings", Icons.Rounded.Settings, Icons.Outlined.Settings, "tab_settings"),
 }
 

@@ -415,14 +415,74 @@ class VisionPipelineUnitTest {
     }
 
     @Test
+    fun yoloTransposed_samplesStridedAnchorsAcrossDeepFpnLayers() {
+        val numAnchors = 8400
+        val channels = 84
+        val data = FloatArray(channels * numAnchors)
+        // First 64 anchors stay near 0 (normalized-looking), while deep anchor 8122 (in 20x20 head, sampled by stride 131) holds pixel coords
+        val a = 8122
+        data[0 * numAnchors + a] = 320f
+        data[1 * numAnchors + a] = 320f
+        data[2 * numAnchors + a] = 120f
+        data[3 * numAnchors + a] = 140f
+        data[(4 + 0) * numAnchors + a] = 0.88f
+
+        val meta = OnnxModelMetadata(
+            id = "yolo11_strided",
+            fileName = "yolo11n.tflite",
+            filePath = "/tmp/yolo11n.tflite",
+            precisionLabel = "INT8",
+            taskMode = VisionTaskMode.OBJECT_DETECTION,
+            inputTensorName = "images",
+            inputTensorShapeText = "1x640x640x3 NHWC",
+            inputWidth = 640,
+            inputHeight = 640,
+            isNchw = false,
+            isFloatInput = true,
+            bgrOrder = false,
+            normalizeMean = floatArrayOf(0f, 0f, 0f),
+            normalizeStd = floatArrayOf(255f, 255f, 255f),
+            decoderHint = "yolo_v8",
+            acceleratorLabel = "LiteRT XNNPACK (4T)",
+            runtimeType = com.example.model.ModelRuntimeType.LITERT,
+            manifestValid = true,
+            manifestStatusText = "LiteRT Manifest Valid",
+            labels = emptyList(),
+            fileSizeBytes = 10_000L,
+            inputSpecs = emptyList(),
+            outputSpecs = emptyList(),
+            summarySubtext = "Object Detection",
+        )
+        val tf = LetterboxTransform(640, 640, 640, 640, 1f, 0f, 0f)
+        val out = TaskOutputDecoders.decode(
+            tensors = listOf(TaskOutputDecoders.RawTensor("Identity", longArrayOf(1L, 84L, numAnchors.toLong()), data)),
+            metadata = meta,
+            activeTask = VisionTaskMode.OBJECT_DETECTION,
+            transform = tf,
+            confThreshold = 0.25f,
+            iouThreshold = 0.45f,
+            enrolledFaces = emptyList(),
+        )
+        assertEquals(1, out.detections.size)
+        val det = out.detections.first()
+        assertEquals("person", det.label)
+        assertEquals(0.406f, det.box.left, 0.02f)
+        assertEquals(0.594f, det.box.right, 0.02f)
+    }
+
+    @Test
     fun colabUrlResolver_handlesBlankRepoAndGithubUrls() {
         assertEquals(
-            SettingsRepository.COLAB_HOME_URL,
+            SettingsRepository.DEFAULT_COLAB_URL,
             SettingsRepository.resolveColabNotebookUrl(""),
         )
         assertEquals(
-            SettingsRepository.COLAB_HOME_URL,
+            SettingsRepository.DEFAULT_COLAB_URL,
             SettingsRepository.resolveColabNotebookUrl("<OWNER>/<REPO>"),
+        )
+        assertEquals(
+            SettingsRepository.DEFAULT_COLAB_URL,
+            SettingsRepository.resolveColabNotebookUrl(SettingsRepository.DEFAULT_COLAB_REPO),
         )
         assertEquals(
             "https://colab.research.google.com/github/alice/mobile-vision/blob/main/tools/Mobile_Vision_Model_Converter.ipynb",

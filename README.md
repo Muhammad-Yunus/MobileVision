@@ -16,7 +16,7 @@
     <img src="https://img.shields.io/badge/Accelerator-OpenCL%20GPU%20FP16%20%7C%20NPU%20INT8%20%7C%20NEON%20SIMD-38BDF8?style=flat-square" alt="Accelerators" />
   </p>
   <p>
-    <a href="https://colab.research.google.com/github/OWNER/REPO/blob/main/tools/Mobile_Vision_Model_Converter.ipynb" target="_blank" rel="noopener noreferrer">
+    <a href="https://colab.research.google.com/github/Muhammad-Yunus/MobileVision/blob/main/tools/Mobile_Vision_Model_Converter.ipynb" target="_blank" rel="noopener noreferrer">
       <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab — Model Conversion" />
     </a>
   </p>
@@ -199,32 +199,29 @@ Standard `onnxruntime-android` does not ship an OpenCL/Vulkan GPU Execution Prov
 ## Model Conversion, Pruning & Quantization Pipeline (`tools/convert_model.py`)
 
 <p>
-  <a href="https://colab.research.google.com/github/OWNER/REPO/blob/main/tools/Mobile_Vision_Model_Converter.ipynb" target="_blank" rel="noopener noreferrer">
+  <a href="https://colab.research.google.com/github/Muhammad-Yunus/MobileVision/blob/main/tools/Mobile_Vision_Model_Converter.ipynb" target="_blank" rel="noopener noreferrer">
     <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab — Model Conversion" />
   </a>
 </p>
 
-> **Google Colab Note:** Ganti `OWNER/REPO` pada URL link di atas dengan username & nama repository GitHub Anda setelah push (atau upload langsung file [`tools/Mobile_Vision_Model_Converter.ipynb`](tools/Mobile_Vision_Model_Converter.ipynb) ke Google Colab untuk meng-install `tools/requirements.txt`, mengunggah model `.pt`/`.onnx`, menjalankan `tools/convert_model.py`, dan mengunduh `.tflite` + `.json` + `.txt`).
+> **Google Colab Note:** Klik badge **Open In Colab** di atas untuk langsung membuka [`tools/Mobile_Vision_Model_Converter.ipynb`](tools/Mobile_Vision_Model_Converter.ipynb) dari repository `Muhammad-Yunus/MobileVision`, meng-install `tools/requirements.txt`, mengunggah model `.pt`/`.onnx`, menjalankan `tools/convert_model.py`, dan mengunduh `.tflite` + `.json` + `.txt`. Untuk konversi *zero-shot* tanpa *re-training* dataset, gunakan `PRUNE_RATIO = 0.0` (pruning pada model Nano seperti `yolo11n` memerlukan *fine-tuning* agar akurasi tidak turun).
 
 To achieve **15–30+ FPS** with YOLO11n/YOLOv8n on mobile devices, run the Colab notebook above or use the bundled converter CLI (or copy a preset command directly from the **Models → Convert & Optimize Studio** sheet in the app):
 
 ```bash
 pip install -r tools/requirements.txt
 
-# 1. Fastest GPU Path: LiteRT FP16 + 25% Backbone Pruning + 416x416 input
+# 1. Fastest GPU Path (Lossless): LiteRT FP16 + 416x416 input
 python tools/convert_model.py \
   --input yolo11n.pt \
   --target litert_gpu_fp16 \
-  --imgsz 416 \
-  --prune 0.25 \
-  --prune-method structured
+  --imgsz 416
 
-# 2. Maximum NPU / NEON Path: Full-INT8 Calibrated LiteRT + BN Recalibration
+# 2. Maximum NPU / NEON Path: Full-INT8 Calibrated LiteRT (use --finetune-epochs if pruning > 0)
 python tools/convert_model.py \
   --input yolo11n.pt \
   --target litert_npu_int8 \
   --imgsz 416 \
-  --prune 0.20 \
   --calib-dir ./calib_images
 
 # 3. ONNX Runtime INT8 Path (convert existing .onnx directly)

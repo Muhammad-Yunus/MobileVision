@@ -28,17 +28,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.CameraAlt
-import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Face
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material.icons.rounded.SwapHoriz
+import com.example.ui.theme.VisionIcons
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,10 +62,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.AutoFixHigh
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -220,7 +208,7 @@ fun ModelsScreen(
                     InputSourceCard(
                         title = "Live Camera Stream",
                         subtitle = "Real-Time CameraX",
-                        icon = Icons.Rounded.CameraAlt,
+                        icon = VisionIcons.CameraAlt,
                         accentColor = VisionEmerald,
                         testTag = "btn_live_camera_stream",
                         onClick = onSelectLiveCamera,
@@ -231,7 +219,7 @@ fun ModelsScreen(
                     InputSourceCard(
                         title = "Choose Image from Gallery",
                         subtitle = "Static Mode",
-                        icon = Icons.Rounded.PhotoLibrary,
+                        icon = VisionIcons.PhotoLibrary,
                         accentColor = VisionCyan,
                         testTag = "btn_choose_gallery_image",
                         onClick = {
@@ -339,7 +327,7 @@ fun ModelsScreen(
                     ),
                     shape = RoundedCornerShape(14.dp),
                 ) {
-                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(VisionIcons.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Load .tflite or .onnx File", fontWeight = FontWeight.SemiBold)
                 }
@@ -353,7 +341,7 @@ fun ModelsScreen(
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = VisionCyan),
                     shape = RoundedCornerShape(14.dp),
                 ) {
-                    Icon(Icons.Rounded.Description, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(VisionIcons.Description, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Attach Manifest (.json) or Labels (.txt)")
                 }
@@ -488,7 +476,9 @@ private fun ActiveModelCard(
                         style = MaterialTheme.typography.bodyMedium,
                         color = VisionTextSecondary,
                     )
-                    val outShape = activeModel.outputSpecs.firstOrNull()?.formattedShape()
+                    val inType = activeModel.inputSpecs.firstOrNull()?.dataType
+                    val outSpec = activeModel.outputSpecs.firstOrNull()
+                    val outShape = outSpec?.formattedShape()
                     Text(
                         text = if (outShape != null) {
                             "${activeModel.inputTensorShapeText}  →  $outShape"
@@ -498,6 +488,13 @@ private fun ActiveModelCard(
                         style = MonoMetricStyle,
                         color = VisionTextSecondary,
                     )
+                    if (inType != null && outSpec != null) {
+                        Text(
+                            text = "Tensors: In=$inType • Out=${outSpec.dataType}",
+                            style = MonoMetricStyle,
+                            color = VisionTextMuted,
+                        )
+                    }
                     if (activeModel.labels.isNotEmpty()) {
                         val preview = if (activeModel.labels.size <= 5) {
                             activeModel.labels.joinToString(", ")
@@ -545,7 +542,7 @@ private fun ActiveModelCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.SwapHoriz,
+                        imageVector = VisionIcons.SwapHoriz,
                         contentDescription = "Hot-Swap Model",
                         tint = VisionTextPrimary,
                         modifier = Modifier.size(19.dp),
@@ -569,7 +566,7 @@ private fun ActiveModelCard(
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = VisionEmerald),
                 shape = RoundedCornerShape(14.dp),
             ) {
-                Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(VisionIcons.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Convert, Prune & Quantize (.pt / .onnx)", fontWeight = FontWeight.SemiBold)
             }
@@ -584,7 +581,7 @@ private fun ActiveModelCard(
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = VisionCyan),
                 shape = RoundedCornerShape(14.dp),
             ) {
-                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(VisionIcons.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Open Model Converter in Google Colab", fontWeight = FontWeight.SemiBold)
             }
@@ -660,10 +657,10 @@ private fun RecentModelCard(
     onClick: () -> Unit,
 ) {
     val taskIcon = when (entry.taskName) {
-        VisionTaskMode.POSE_ESTIMATION.name -> Icons.Rounded.AccessibilityNew
-        VisionTaskMode.FACE_RECOGNITION.name -> Icons.Rounded.Face
-        VisionTaskMode.CLASSIFICATION.name -> Icons.Rounded.Hub
-        else -> Icons.Rounded.CenterFocusStrong
+        VisionTaskMode.POSE_ESTIMATION.name -> VisionIcons.AccessibilityNew
+        VisionTaskMode.FACE_RECOGNITION.name -> VisionIcons.Face
+        VisionTaskMode.CLASSIFICATION.name -> VisionIcons.Hub
+        else -> VisionIcons.CenterFocusStrong
     }
     IosGlassSurface(
         modifier = Modifier
@@ -814,7 +811,7 @@ private fun ConvertAndOptimizeModalSheet(
     var sourceIsPt by remember { mutableStateOf(true) }
     var target by remember { mutableStateOf(ConvertTargetPreset.LITERT_GPU_FP16) }
     var imgsz by remember { mutableStateOf(416) }
-    var prunePct by remember { mutableStateOf(25) }
+    var prunePct by remember { mutableStateOf(0) }
     var copiedFeedback by remember { mutableStateOf(false) }
     var colabInput by remember(savedColabInput) { mutableStateOf(savedColabInput) }
 
@@ -823,10 +820,10 @@ private fun ConvertAndOptimizeModalSheet(
     val command = buildString {
         append("python tools/convert_model.py --input $inputName --target ${target.cliFlag} --imgsz $imgsz")
         if (effectivePrune > 0) {
-            append(" --prune ${"%.2f".format(effectivePrune / 100f)} --prune-method structured")
+            append(" --prune ${"%.2f".format(effectivePrune / 100f)} --prune-method structured --finetune-epochs 3")
         }
-        if (target == ConvertTargetPreset.LITERT_NPU_INT8 || target == ConvertTargetPreset.ONNX_INT8) {
-            append(" --calib-dir ./calib_images")
+        if (target == ConvertTargetPreset.LITERT_NPU_INT8 || target == ConvertTargetPreset.ONNX_INT8 || effectivePrune > 0) {
+            append(" --auto-coco-calib")
         }
     }
 
@@ -859,7 +856,7 @@ private fun ConvertAndOptimizeModalSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, tint = VisionEmerald)
+                Icon(VisionIcons.AutoFixHigh, contentDescription = null, tint = VisionEmerald)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = "Convert, Prune & Quantize Studio",
@@ -956,7 +953,7 @@ private fun ConvertAndOptimizeModalSheet(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Rounded.Speed, contentDescription = null, tint = VisionEmerald, modifier = Modifier.size(18.dp))
+                    Icon(VisionIcons.Speed, contentDescription = null, tint = VisionEmerald, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = estimatedSpeedup,
@@ -1004,7 +1001,7 @@ private fun ConvertAndOptimizeModalSheet(
                     ),
                     shape = RoundedCornerShape(14.dp),
                 ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Icon(VisionIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(17.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(if (copiedFeedback) "Command Copied!" else "Copy CLI Command", fontWeight = FontWeight.SemiBold)
                 }
@@ -1027,7 +1024,7 @@ private fun ConvertAndOptimizeModalSheet(
                 value = colabInput,
                 onValueChange = { colabInput = it },
                 label = { Text("GitHub Repo (owner/repo) or Colab URL") },
-                placeholder = { Text("owner/repo (optional — blank opens Colab)") },
+                placeholder = { Text("Muhammad-Yunus/MobileVision") },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = VisionTextPrimary,
@@ -1061,7 +1058,7 @@ private fun ConvertAndOptimizeModalSheet(
                 ),
                 shape = RoundedCornerShape(14.dp),
             ) {
-                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(VisionIcons.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Open Colab Notebook", fontWeight = FontWeight.Bold)
             }

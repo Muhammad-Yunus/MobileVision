@@ -29,13 +29,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.Analytics
-import androidx.compose.material.icons.rounded.CameraAlt
-import androidx.compose.material.icons.rounded.Face
-import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
+import com.example.ui.theme.VisionIcons
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -175,7 +171,7 @@ fun HomeScreen(
                                 "${state.recentModels.size} local models ready"
                             },
                             badgeText = state.activeModel?.runtimeType?.badge ?: "DUAL",
-                            icon = Icons.Rounded.Layers,
+                            icon = VisionIcons.Layers,
                             accentColor = VisionCyan,
                             testTag = "home_card_models",
                             onClick = onOpenModels,
@@ -185,7 +181,7 @@ fun HomeScreen(
                             title = "Live Camera",
                             subtitle = "Real-time CameraX stream",
                             badgeText = "LIVE",
-                            icon = Icons.Rounded.CameraAlt,
+                            icon = VisionIcons.CameraAlt,
                             accentColor = VisionEmerald,
                             testTag = "home_card_camera",
                             onClick = onLaunchLiveCamera,
@@ -203,7 +199,7 @@ fun HomeScreen(
                             title = "Static Image",
                             subtitle = "Infer photo from gallery",
                             badgeText = "PHOTO",
-                            icon = Icons.Rounded.PhotoLibrary,
+                            icon = VisionIcons.PhotoLibrary,
                             accentColor = VisionBlue,
                             testTag = "home_card_static",
                             onClick = {
@@ -217,7 +213,7 @@ fun HomeScreen(
                             title = "Zone Analytics",
                             subtitle = "Crossing IN/OUT & dwell",
                             badgeText = "${liveOverlay.analytics.totalLineCross} Cross",
-                            icon = Icons.Rounded.Analytics,
+                            icon = VisionIcons.Analytics,
                             accentColor = VisionAmber,
                             testTag = "home_card_analytics",
                             onClick = onOpenAnalytics,
@@ -235,7 +231,7 @@ fun HomeScreen(
                             title = "Face Gallery",
                             subtitle = "Local identity matching",
                             badgeText = "${state.enrolledFaces.size} Faces",
-                            icon = Icons.Rounded.Face,
+                            icon = VisionIcons.Face,
                             accentColor = VisionViolet,
                             testTag = "home_card_faces",
                             onClick = onOpenFaceGallery,
@@ -371,7 +367,7 @@ private fun MascotHeroGlassCard(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
-                            imageVector = if (state.activeModel != null) Icons.Rounded.PlayArrow else Icons.Rounded.Layers,
+                            imageVector = if (state.activeModel != null) Icons.Rounded.PlayArrow else VisionIcons.Layers,
                             contentDescription = null,
                             tint = VisionTextPrimary,
                             modifier = Modifier.size(18.dp),

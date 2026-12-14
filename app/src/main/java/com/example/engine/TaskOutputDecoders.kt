@@ -399,24 +399,26 @@ object TaskOutputDecoders {
         if (numClasses <= 0 || data.size < channels * numAnchors) return emptyList()
         val effectiveLabels = resolveLabelsForClassCount(labels, numClasses)
 
-        // Detect normalized coords vs pixel coords AND logit vs probability scores across sample anchors
+        // Detect normalized coords vs pixel coords AND logit vs probability scores across strided FPN anchors
         var maxCoord = 0f
         var needsSigmoid = false
-        val sample = min(numAnchors, 64)
-        for (a in 0 until sample) {
-            maxCoord = max(maxCoord, data[a])
-            maxCoord = max(maxCoord, data[numAnchors + a])
-            maxCoord = max(maxCoord, data[numAnchors * 2 + a])
-            maxCoord = max(maxCoord, data[numAnchors * 3 + a])
+        val step = max(1, numAnchors / 64)
+        var aSample = 0
+        while (aSample < numAnchors) {
+            maxCoord = max(maxCoord, data[aSample])
+            maxCoord = max(maxCoord, data[numAnchors + aSample])
+            maxCoord = max(maxCoord, data[numAnchors * 2 + aSample])
+            maxCoord = max(maxCoord, data[numAnchors * 3 + aSample])
             if (!needsSigmoid) {
                 for (c in 0 until numClasses) {
-                    val raw = data[(4 + c) * numAnchors + a]
+                    val raw = data[(4 + c) * numAnchors + aSample]
                     if (raw < -0.05f || raw > 1.05f) {
                         needsSigmoid = true
                         break
                     }
                 }
             }
+            aSample += step
         }
         val isNorm = maxCoord <= 1.5f
 

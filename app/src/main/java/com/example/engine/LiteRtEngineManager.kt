@@ -142,7 +142,7 @@ class LiteRtEngineManager(
             val compiled = createAcceleratedModel(
                 modelFile = modelFile,
                 settings = settings,
-                isQuantized = !isFloatInput,
+                isQuantized = !isFloatInput || precisionLabel == "INT8",
             )
 
             val metadata = OnnxModelMetadata(
