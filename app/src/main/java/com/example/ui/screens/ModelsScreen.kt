@@ -63,16 +63,24 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.sp
+import com.example.data.SettingsRepository
 import com.example.model.ModelRuntimeType
 import com.example.model.OnnxModelMetadata
 import com.example.model.RecentModelEntry
@@ -101,12 +109,15 @@ fun ModelsScreen(
     state: VisionUiState,
     modelsDirectoryPath: String,
     onHotSwapModel: (RecentModelEntry) -> Unit,
-    onImportOnnxUri: (android.net.Uri) -> Unit,
-    onImportManifestUri: (android.net.Uri, RecentModelEntry?) -> Unit,
+    onImportOnnxUri: (Uri) -> Unit,
+    onImportManifestUri: (Uri, RecentModelEntry?) -> Unit,
     onSelectLiveCamera: () -> Unit,
-    onSelectStaticImageUri: (android.net.Uri) -> Unit,
+    onSelectStaticImageUri: (Uri) -> Unit,
+    onSaveColabUrl: (String) -> Unit = {},
+    onColabLaunchError: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     var showHotSwapSheet by remember { mutableStateOf(false) }
     var showConvertSheet by remember { mutableStateOf(false) }
 
@@ -188,6 +199,13 @@ fun ModelsScreen(
                         activeModel = state.activeModel,
                         onHotSwapClick = { showHotSwapSheet = true },
                         onOpenConvertStudio = { showConvertSheet = true },
+                        onOpenColab = {
+                            launchColabBrowser(
+                                context = context,
+                                rawUrl = state.settings.colabNotebookUrl,
+                                onError = onColabLaunchError,
+                            )
+                        },
                     )
                 }
 
@@ -362,12 +380,37 @@ fun ModelsScreen(
     }
     if (showConvertSheet) {
         ConvertAndOptimizeModalSheet(
+            savedColabInput = state.settings.colabNotebookUrl,
             onDismiss = { showConvertSheet = false },
             onOpenImport = {
                 showConvertSheet = false
                 onnxPickerLauncher.launch(arrayOf("*/*"))
             },
+            onOpenColab = { input ->
+                onSaveColabUrl(input)
+                launchColabBrowser(
+                    context = context,
+                    rawUrl = input,
+                    onError = onColabLaunchError,
+                )
+            },
         )
+    }
+}
+
+private fun launchColabBrowser(
+    context: Context,
+    rawUrl: String,
+    onError: (String) -> Unit,
+) {
+    val resolvedUrl = SettingsRepository.resolveColabNotebookUrl(rawUrl)
+    runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(resolvedUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    }.onFailure { err ->
+        onError("Unable to open Google Colab: ${err.message ?: "No browser app found"}")
     }
 }
 
@@ -376,6 +419,7 @@ private fun ActiveModelCard(
     activeModel: OnnxModelMetadata?,
     onHotSwapClick: () -> Unit,
     onOpenConvertStudio: () -> Unit,
+    onOpenColab: () -> Unit,
 ) {
     IosGlassSurface(
         modifier = Modifier.fillMaxWidth(),
@@ -528,6 +572,21 @@ private fun ActiveModelCard(
                 Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Convert, Prune & Quantize (.pt / .onnx)", fontWeight = FontWeight.SemiBold)
+            }
+
+            OutlinedButton(
+                onClick = onOpenColab,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("btn_open_colab"),
+                border = BorderStroke(1.dp, VisionCyan.copy(alpha = 0.65f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = VisionCyan),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Open Model Converter in Google Colab", fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -746,8 +805,10 @@ private enum class ConvertTargetPreset(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ConvertAndOptimizeModalSheet(
+    savedColabInput: String,
     onDismiss: () -> Unit,
     onOpenImport: () -> Unit,
+    onOpenColab: (String) -> Unit,
 ) {
     val clipboardManager = LocalClipboardManager.current
     var sourceIsPt by remember { mutableStateOf(true) }
@@ -755,6 +816,7 @@ private fun ConvertAndOptimizeModalSheet(
     var imgsz by remember { mutableStateOf(416) }
     var prunePct by remember { mutableStateOf(25) }
     var copiedFeedback by remember { mutableStateOf(false) }
+    var colabInput by remember(savedColabInput) { mutableStateOf(savedColabInput) }
 
     val inputName = if (sourceIsPt) "yolo11n.pt" else "yolo11n.onnx"
     val effectivePrune = if (sourceIsPt) prunePct else 0
@@ -958,6 +1020,50 @@ private fun ConvertAndOptimizeModalSheet(
                 ) {
                     Text("Import Result", fontWeight = FontWeight.SemiBold)
                 }
+            }
+
+            SectionOverline("4. RUN IN GOOGLE COLAB (UPLOAD .PT / DOWNLOAD .TFLITE)")
+            OutlinedTextField(
+                value = colabInput,
+                onValueChange = { colabInput = it },
+                label = { Text("GitHub Repo (owner/repo) or Colab URL") },
+                placeholder = { Text("owner/repo (optional — blank opens Colab)") },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = VisionTextPrimary,
+                    unfocusedTextColor = VisionTextPrimary,
+                    focusedBorderColor = VisionCyan,
+                    unfocusedBorderColor = VisionBorderBright,
+                    focusedLabelColor = VisionCyan,
+                    unfocusedLabelColor = VisionTextSecondary,
+                    cursorColor = VisionCyan,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("input_colab_url"),
+            )
+            Text(
+                text = "Target: ${SettingsRepository.resolveColabNotebookUrl(colabInput)}",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily, fontSize = 10.sp),
+                color = VisionTextMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Button(
+                onClick = { onOpenColab(colabInput) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("btn_open_colab_sheet"),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VisionEmerald,
+                    contentColor = Color(0xFF062019),
+                ),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Open Colab Notebook", fontWeight = FontWeight.Bold)
             }
 
             Spacer(modifier = Modifier.height(14.dp))

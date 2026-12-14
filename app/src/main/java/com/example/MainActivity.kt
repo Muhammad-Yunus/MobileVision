@@ -165,6 +165,8 @@ fun MobileVisionApp(
                         viewModel.selectStaticImage(uri)
                         navigateToTab(VisionTab.CAMERA)
                     },
+                    onSaveColabUrl = viewModel::updateColabNotebookUrl,
+                    onColabLaunchError = viewModel::notifyStatusMessage,
                 )
             }
 

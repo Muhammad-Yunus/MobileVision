@@ -414,6 +414,34 @@ class VisionPipelineUnitTest {
         assertEquals(0, mirror0.xTerms[3])
     }
 
+    @Test
+    fun colabUrlResolver_handlesBlankRepoAndGithubUrls() {
+        assertEquals(
+            SettingsRepository.COLAB_HOME_URL,
+            SettingsRepository.resolveColabNotebookUrl(""),
+        )
+        assertEquals(
+            SettingsRepository.COLAB_HOME_URL,
+            SettingsRepository.resolveColabNotebookUrl("<OWNER>/<REPO>"),
+        )
+        assertEquals(
+            "https://colab.research.google.com/github/alice/mobile-vision/blob/main/tools/Mobile_Vision_Model_Converter.ipynb",
+            SettingsRepository.resolveColabNotebookUrl("alice/mobile-vision"),
+        )
+        assertEquals(
+            "https://colab.research.google.com/github/alice/mobile-vision/blob/main/tools/Mobile_Vision_Model_Converter.ipynb",
+            SettingsRepository.resolveColabNotebookUrl("https://github.com/alice/mobile-vision/"),
+        )
+        assertEquals(
+            "https://colab.research.google.com/github/alice/mobile-vision/blob/dev/tools/Mobile_Vision_Model_Converter.ipynb",
+            SettingsRepository.resolveColabNotebookUrl("https://github.com/alice/mobile-vision/blob/dev/tools/Mobile_Vision_Model_Converter.ipynb"),
+        )
+        assertEquals(
+            "https://colab.research.google.com/drive/1AbCdEfGhIjKlMnOpQrStUvWxYz",
+            SettingsRepository.resolveColabNotebookUrl("https://colab.research.google.com/drive/1AbCdEfGhIjKlMnOpQrStUvWxYz"),
+        )
+    }
+
     /**
      * Constructs a valid little-endian TFL3 FlatBuffer matching Google TFLite schema.fbs:
      * Model { subgraphs (field 2), description (field 3) }

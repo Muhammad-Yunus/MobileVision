@@ -108,8 +108,12 @@ def collect_calibration_images(calib_dir: Optional[str], limit: int) -> List[str
     images: List[str] = []
     for pat in patterns:
         images.extend(glob.glob(os.path.join(calib_dir, "**", pat), recursive=True))
-    images.sort()
-    return images[: max(1, limit)]
+    filtered = [
+        p for p in images
+        if "__MACOSX" not in Path(p).parts and not Path(p).name.startswith("._")
+    ]
+    filtered.sort()
+    return filtered[: max(1, limit)]
 
 
 def build_temp_calib_yaml(images: List[str], num_classes: int, temp_dir: str) -> str:
@@ -197,12 +201,17 @@ def apply_pytorch_pruning(
                 m.reset_running_stats()
                 m.momentum = None  # cumulative moving average
 
+        try:
+            model_device = next(torch_model.parameters()).device
+        except StopIteration:
+            model_device = torch.device("cpu")
+
         with torch.no_grad():
             for img_path in calib_images[:24]:
                 with Image.open(img_path) as im:
                     rgb = im.convert("RGB").resize((imgsz, imgsz))
                     arr = np.asarray(rgb, dtype=np.float32) / 255.0
-                    tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
+                    tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(model_device)
                     torch_model(tensor)
 
         torch_model.eval()
@@ -300,6 +309,12 @@ def convert_from_pytorch(args: argparse.Namespace, output_dir: Path, base_name: 
 
             print(f"[Export] Mengekspor LiteRT (.tflite) target={args.target} precision={precision} imgsz={args.imgsz}...")
             exported_path = Path(yolo.export(**export_kwargs))
+            if exported_path.is_dir():
+                candidates = sorted(exported_path.glob("*.tflite"))
+                if not candidates:
+                    raise FileNotFoundError(f"Tidak ditemukan file .tflite di {exported_path}")
+                tag = "int8" if is_int8 else ("float16" if is_fp16 else "float32")
+                exported_path = next((c for c in candidates if tag in c.name.lower()), candidates[0])
             dest_path = output_dir / f"{base_name}_{args.target}_{args.imgsz}.tflite"
             shutil.copy2(exported_path, dest_path)
             write_manifest_and_labels(

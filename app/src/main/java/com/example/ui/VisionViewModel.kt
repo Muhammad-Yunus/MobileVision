@@ -651,6 +651,18 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun updateColabNotebookUrl(rawUrl: String) {
+        val cleaned = rawUrl.trim()
+        viewModelScope.launch {
+            settingsRepository.updateSettings { it.copy(colabNotebookUrl = cleaned) }
+        }
+        _uiState.update { it.copy(settings = it.settings.copy(colabNotebookUrl = cleaned)) }
+    }
+
+    fun notifyStatusMessage(message: String) {
+        _uiState.update { it.copy(statusBannerMessage = message) }
+    }
+
     fun enrollFaceFromCurrentViewport(name: String) {
         viewModelScope.launch(inferenceDispatcher) {
             val state = _uiState.value

@@ -26,6 +26,7 @@ class SettingsRepository(private val context: Context) {
         val USE_FRONT_CAMERA = booleanPreferencesKey("use_front_camera")
         val SHOW_TRAJECTORIES = booleanPreferencesKey("show_trajectories")
         val LAST_MODEL_PATH = stringPreferencesKey("last_model_path")
+        val COLAB_NOTEBOOK_URL = stringPreferencesKey("colab_notebook_url")
     }
 
     val settingsFlow: Flow<RuntimeSettings> = context.visionSettingsDataStore.data.map { prefs ->
@@ -38,6 +39,7 @@ class SettingsRepository(private val context: Context) {
             targetResolutionHeight = prefs[Keys.RES_HEIGHT] ?: 480,
             useFrontCamera = prefs[Keys.USE_FRONT_CAMERA] ?: false,
             showTrajectories = prefs[Keys.SHOW_TRAJECTORIES] ?: true,
+            colabNotebookUrl = prefs[Keys.COLAB_NOTEBOOK_URL] ?: "",
         )
     }
 
@@ -56,6 +58,7 @@ class SettingsRepository(private val context: Context) {
                 targetResolutionHeight = prefs[Keys.RES_HEIGHT] ?: 480,
                 useFrontCamera = prefs[Keys.USE_FRONT_CAMERA] ?: false,
                 showTrajectories = prefs[Keys.SHOW_TRAJECTORIES] ?: true,
+                colabNotebookUrl = prefs[Keys.COLAB_NOTEBOOK_URL] ?: "",
             )
             val updated = transform(current)
             prefs[Keys.EXECUTION_PROVIDER] = updated.executionProvider.name
@@ -66,6 +69,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.RES_HEIGHT] = updated.targetResolutionHeight
             prefs[Keys.USE_FRONT_CAMERA] = updated.useFrontCamera
             prefs[Keys.SHOW_TRAJECTORIES] = updated.showTrajectories
+            prefs[Keys.COLAB_NOTEBOOK_URL] = updated.colabNotebookUrl
         }
     }
 
@@ -76,12 +80,44 @@ class SettingsRepository(private val context: Context) {
     }
 
     companion object {
+        const val COLAB_HOME_URL = "https://colab.research.google.com/"
+        const val NOTEBOOK_REPO_PATH = "tools/Mobile_Vision_Model_Converter.ipynb"
+        private val OWNER_REPO_REGEX = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
         fun parseExecutionProvider(raw: String?): ExecutionProviderOption = when (raw) {
             null -> ExecutionProviderOption.AUTO
             "CPU_XNNPACK" -> ExecutionProviderOption.XNNPACK
             "NNAPI", "NNAPI_FP16" -> ExecutionProviderOption.NPU
             else -> runCatching { ExecutionProviderOption.valueOf(raw) }
                 .getOrDefault(ExecutionProviderOption.AUTO)
+        }
+
+        fun resolveColabNotebookUrl(rawInput: String?): String {
+            val trimmed = rawInput?.trim().orEmpty()
+            if (trimmed.isEmpty() || '<' in trimmed || '>' in trimmed) {
+                return COLAB_HOME_URL
+            }
+            if (OWNER_REPO_REGEX.matches(trimmed)) {
+                return "https://colab.research.google.com/github/$trimmed/blob/main/$NOTEBOOK_REPO_PATH"
+            }
+            if (trimmed.startsWith("https://github.com/") || trimmed.startsWith("http://github.com/")) {
+                val clean = trimmed
+                    .removePrefix("https://github.com/")
+                    .removePrefix("http://github.com/")
+                    .trim('/')
+                val parts = clean.split('/')
+                if (parts.size == 2) {
+                    return "https://colab.research.google.com/github/${parts[0]}/${parts[1]}/blob/main/$NOTEBOOK_REPO_PATH"
+                }
+                if (parts.size >= 4 && parts[2] == "blob") {
+                    return "https://colab.research.google.com/github/$clean"
+                }
+            }
+            return if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+                trimmed
+            } else {
+                COLAB_HOME_URL
+            }
         }
     }
 }

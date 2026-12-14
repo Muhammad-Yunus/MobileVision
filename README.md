@@ -15,6 +15,11 @@
     <img src="https://img.shields.io/badge/Inference-100%25%20On--Device-10B981?style=flat-square" alt="Offline Inference" />
     <img src="https://img.shields.io/badge/Accelerator-OpenCL%20GPU%20FP16%20%7C%20NPU%20INT8%20%7C%20NEON%20SIMD-38BDF8?style=flat-square" alt="Accelerators" />
   </p>
+  <p>
+    <a href="https://colab.research.google.com/github/OWNER/REPO/blob/main/tools/Mobile_Vision_Model_Converter.ipynb" target="_blank" rel="noopener noreferrer">
+      <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab — Model Conversion" />
+    </a>
+  </p>
 </div>
 
 ---
@@ -78,6 +83,7 @@ Mobile Vision/
 ├── .github/workflows/
 │   └── android-ci.yml                        # GitHub Actions CI/CD (test, debug/release APK & AAB)
 ├── tools/
+│   ├── Mobile_Vision_Model_Converter.ipynb    # Interactive Google Colab converter (install, upload, prune, export & download .tflite)
 │   ├── convert_model.py                      # .pt/.onnx -> LiteRT GPU FP16 / NPU INT8 / ONNX INT8 + Pruning CLI
 │   └── requirements.txt                      # Python conversion & quantization dependencies
 ├── app/
@@ -192,7 +198,15 @@ Standard `onnxruntime-android` does not ship an OpenCL/Vulkan GPU Execution Prov
 
 ## Model Conversion, Pruning & Quantization Pipeline (`tools/convert_model.py`)
 
-To achieve **15–30+ FPS** with YOLO11n/YOLOv8n on mobile devices, use the bundled converter CLI (or copy a preset command directly from the **Models → Convert & Optimize Studio** sheet in the app):
+<p>
+  <a href="https://colab.research.google.com/github/OWNER/REPO/blob/main/tools/Mobile_Vision_Model_Converter.ipynb" target="_blank" rel="noopener noreferrer">
+    <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab — Model Conversion" />
+  </a>
+</p>
+
+> **Google Colab Note:** Ganti `OWNER/REPO` pada URL link di atas dengan username & nama repository GitHub Anda setelah push (atau upload langsung file [`tools/Mobile_Vision_Model_Converter.ipynb`](tools/Mobile_Vision_Model_Converter.ipynb) ke Google Colab untuk meng-install `tools/requirements.txt`, mengunggah model `.pt`/`.onnx`, menjalankan `tools/convert_model.py`, dan mengunduh `.tflite` + `.json` + `.txt`).
+
+To achieve **15–30+ FPS** with YOLO11n/YOLOv8n on mobile devices, run the Colab notebook above or use the bundled converter CLI (or copy a preset command directly from the **Models → Convert & Optimize Studio** sheet in the app):
 
 ```bash
 pip install -r tools/requirements.txt
