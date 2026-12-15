@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
-MV_CONVERTER_VERSION = 4
+MV_CONVERTER_VERSION = 5
 
 
 DEFAULT_COCO_80_LABELS = [
@@ -466,46 +466,51 @@ def verify_exported_model(
             except Exception as exc:
                 if log_details:
                     print(f"[Verify] Skip inspeksi TFLite: {exc}")
-                return 0.0
+                return -1.0
 
-        interp.allocate_tensors()
-        in_details = interp.get_input_details()
-        out_details = interp.get_output_details()
-        if log_details:
-            print("[Verify LiteRT] Inputs :", [(d["name"], d["shape"].tolist(), str(d["dtype"]), d.get("quantization")) for d in in_details])
-            print("[Verify LiteRT] Outputs:", [(d["name"], d["shape"].tolist(), str(d["dtype"]), d.get("quantization")) for d in out_details])
-
-        if sample_img and in_details:
-            d0 = in_details[0]
-            arr = _load_sample_rgb_letterbox(sample_img, imgsz)[None, ...]
-            dtype = d0["dtype"]
-            if dtype in (np.int8, np.uint8):
-                scale, zp = d0.get("quantization", (1.0, 0))
-                scale = scale if scale else 1.0
-                q = np.round(arr / scale + zp)
-                if dtype == np.int8:
-                    tensor_in = np.clip(q, -128, 127).astype(np.int8)
-                else:
-                    tensor_in = np.clip(q, 0, 255).astype(np.uint8)
-            else:
-                tensor_in = arr.astype(np.float32)
-
-            interp.set_tensor(d0["index"], tensor_in)
-            interp.invoke()
-            out_d = out_details[0]
-            out_arr = interp.get_tensor(out_d["index"])
-            if out_arr.dtype in (np.int8, np.uint8):
-                osc, ozp = out_d.get("quantization", (1.0, 0))
-                osc = osc if osc else 1.0
-                out_arr = (out_arr.astype(np.float32) - float(ozp)) * float(osc)
-            max_prob, hits = _summarize_output(out_arr, task, labels)
+        try:
+            interp.allocate_tensors()
+            in_details = interp.get_input_details()
+            out_details = interp.get_output_details()
             if log_details:
-                print(f"[Verify LiteRT] Uji '{Path(sample_img).name}' -> max_conf={max_prob:.3f} | hits(>=0.20)={len(hits)} {hits[:4]}")
-                if max_prob < 0.20 and task != "face_recognition":
-                    print(
-                        "[WARN] Skor deteksi di bawah 0.20! Jika memakai pruning (--prune > 0) pada model Nano tanpa fine-tuning, "
-                        "jalankan ulang dengan --prune 0.0 atau gunakan --target litert_gpu_fp16."
-                    )
+                print("[Verify LiteRT] Inputs :", [(d["name"], d["shape"].tolist(), str(d["dtype"]), d.get("quantization")) for d in in_details])
+                print("[Verify LiteRT] Outputs:", [(d["name"], d["shape"].tolist(), str(d["dtype"]), d.get("quantization")) for d in out_details])
+
+            if sample_img and in_details:
+                d0 = in_details[0]
+                arr = _load_sample_rgb_letterbox(sample_img, imgsz)[None, ...]
+                dtype = d0["dtype"]
+                if dtype in (np.int8, np.uint8):
+                    scale, zp = d0.get("quantization", (1.0, 0))
+                    scale = scale if scale else 1.0
+                    q = np.round(arr / scale + zp)
+                    if dtype == np.int8:
+                        tensor_in = np.clip(q, -128, 127).astype(np.int8)
+                    else:
+                        tensor_in = np.clip(q, 0, 255).astype(np.uint8)
+                else:
+                    tensor_in = arr.astype(np.float32)
+
+                interp.set_tensor(d0["index"], tensor_in)
+                interp.invoke()
+                out_d = out_details[0]
+                out_arr = interp.get_tensor(out_d["index"])
+                if out_arr.dtype in (np.int8, np.uint8):
+                    osc, ozp = out_d.get("quantization", (1.0, 0))
+                    osc = osc if osc else 1.0
+                    out_arr = (out_arr.astype(np.float32) - float(ozp)) * float(osc)
+                max_prob, hits = _summarize_output(out_arr, task, labels)
+                if log_details:
+                    print(f"[Verify LiteRT] Uji '{Path(sample_img).name}' -> max_conf={max_prob:.3f} | hits(>=0.20)={len(hits)} {hits[:4]}")
+                    if max_prob < 0.20 and task != "face_recognition":
+                        print(
+                            "[WARN] Skor deteksi di bawah 0.20! Jika memakai pruning (--prune > 0) pada model Nano tanpa fine-tuning, "
+                            "jalankan ulang dengan --prune 0.0 atau gunakan --target litert_gpu_fp16."
+                        )
+        except Exception as exc:
+            if log_details:
+                print(f"[Verify LiteRT] Model '{model_path.name}' gagal dijalankan di Interpreter: {exc}")
+            return -1.0
 
     elif model_path.suffix.lower() == ".onnx":
         try:
@@ -544,37 +549,66 @@ def select_best_tflite_candidate(
     imgsz: int,
     labels: List[str],
     calib_images: List[str],
-) -> Path:
-    if len(candidates) == 1:
-        return candidates[0]
+) -> Tuple[Path, str]:
+    def infer_precision_from_name(p: Path) -> str:
+        low = p.name.lower()
+        if "int8" in low or "integer_quant" in low:
+            return "INT8"
+        if "float16" in low or "fp16" in low:
+            return "FP16"
+        return "FP32"
+
+    probed: List[Tuple[Path, float]] = []
+    for c in candidates:
+        score = verify_exported_model(c, task, imgsz, labels, calib_images, log_details=False)
+        probed.append((c, score))
+
+    runnable = [(c, s) for c, s in probed if s >= 0.0]
+    pool = runnable if runnable else probed
 
     if is_int8:
-        full_int8 = next((c for c in candidates if "full_integer_quant" in c.name.lower()), None)
-        float_io_int8 = next(
-            (c for c in candidates if "int8" in c.name.lower() and "full_integer_quant" not in c.name.lower()),
+        full_pair = next(((c, s) for c, s in pool if "full_integer_quant" in c.name.lower()), None)
+        float_io_pair = next(
+            (
+                (c, s)
+                for c, s in pool
+                if ("int8" in c.name.lower() or "integer_quant" in c.name.lower())
+                and "full_integer_quant" not in c.name.lower()
+            ),
             None,
         )
-        if int8_mode == "full_int8" and full_int8 is not None:
-            return full_int8
-        if int8_mode == "float_io" and float_io_int8 is not None:
-            return float_io_int8
-        if full_int8 is not None and float_io_int8 is not None:
-            # Uji full_integer_quant (ideal untuk NPU delegate); jika skor valid (>=0.25) pilih NPU INT8 I/O,
-            # jika drop drastis, fallback ke *_int8.tflite (FP32 I/O + INT8 internal)
-            conf_full = verify_exported_model(full_int8, task, imgsz, labels, calib_images, log_details=False)
-            conf_float_io = verify_exported_model(float_io_int8, task, imgsz, labels, calib_images, log_details=False)
+        if int8_mode == "full_int8" and full_pair is not None:
+            return full_pair[0], "INT8"
+        if int8_mode == "float_io" and float_io_pair is not None:
+            return float_io_pair[0], "INT8"
+        if full_pair is not None and float_io_pair is not None:
+            conf_full = full_pair[1]
+            conf_float_io = float_io_pair[1]
             print(
                 f"[NPU INT8 Auto-Select] full_integer_quant max_conf={conf_full:.3f} vs int8(float_io) max_conf={conf_float_io:.3f}"
             )
             if conf_full >= 0.25 or conf_full >= conf_float_io * 0.85:
-                print(f"[NPU INT8 Auto-Select] Memilih '{full_int8.name}' (Pure INT8 I/O untuk NPU Delegate).")
-                return full_int8
-            print(f"[NPU INT8 Auto-Select] Memilih '{float_io_int8.name}' (FP32 I/O + INT8 internal untuk akurasi stabil).")
-            return float_io_int8
-        return full_int8 or float_io_int8 or candidates[0]
+                print(f"[NPU INT8 Auto-Select] Memilih '{full_pair[0].name}' (Pure INT8 I/O untuk NPU Delegate).")
+                return full_pair[0], "INT8"
+            print(f"[NPU INT8 Auto-Select] Memilih '{float_io_pair[0].name}' (FP32 I/O + INT8 internal untuk akurasi stabil).")
+            return float_io_pair[0], "INT8"
+        chosen_pair = full_pair or float_io_pair or pool[0]
+        return chosen_pair[0], infer_precision_from_name(chosen_pair[0])
 
-    tag = "float16" if is_fp16 else "float32"
-    return next((c for c in candidates if tag in c.name.lower()), candidates[0])
+    if is_fp16:
+        fp16_pair = next(((c, s) for c, s in runnable if "float16" in c.name.lower()), None)
+        if fp16_pair is not None:
+            return fp16_pair[0], "FP16"
+        fp32_pair = next(((c, s) for c, s in runnable if "float32" in c.name.lower()), None)
+        if fp32_pair is not None:
+            print(
+                f"[LiteRT Auto-Select] Varian float16 tidak didukung oleh kernel CONV_2D CPU/Interpreter; "
+                f"memilih '{fp32_pair[0].name}' (tetap dijalankan sebagai GPU FP16 oleh LiteRT Android)."
+            )
+            return fp32_pair[0], "FP32"
+
+    fp32_default = next(((c, s) for c, s in pool if "float32" in c.name.lower()), pool[0])
+    return fp32_default[0], infer_precision_from_name(fp32_default[0])
 
 
 def resolve_input_model_path(raw_input: str) -> Optional[Path]:
@@ -734,7 +768,7 @@ def convert_from_pytorch(args: argparse.Namespace, output_dir: Path, base_name: 
                 if not candidates:
                     raise FileNotFoundError(f"Tidak ditemukan file .tflite di {exported_path}")
 
-                selected_path = select_best_tflite_candidate(
+                selected_path, actual_precision = select_best_tflite_candidate(
                     candidates=candidates,
                     is_int8=is_int8,
                     is_fp16=is_fp16,
@@ -747,7 +781,7 @@ def convert_from_pytorch(args: argparse.Namespace, output_dir: Path, base_name: 
                 dest_path = output_dir / f"{base_name}_{args.target}_{args.imgsz}.tflite"
                 shutil.copy2(selected_path, dest_path)
                 write_manifest_and_labels(
-                    dest_path, task, decoder, precision, args.imgsz, "NHWC", labels
+                    dest_path, task, decoder, actual_precision, args.imgsz, "NHWC", labels
                 )
                 return dest_path, task, labels, calib_images
             except Exception as exc:
@@ -851,18 +885,25 @@ def finalize_onnx_target(
         return dest_path
 
     # Target LiteRT (.tflite) dari input .onnx via onnx2tf
+    import inspect
     import onnx2tf
     import tensorflow as tf
 
     with tempfile.TemporaryDirectory(prefix="mv_onnx2tf_") as tf_dir:
         print(f"[Convert] Mengonversi .onnx -> SavedModel -> LiteRT (.tflite) via onnx2tf...")
+        sig_params = inspect.signature(onnx2tf.convert).parameters
+        conv_kwargs = {
+            "input_onnx_file_path": str(onnx_src),
+            "output_folder_path": tf_dir,
+        }
+        if "non_verbose" in sig_params:
+            conv_kwargs["non_verbose"] = True
+        if args.target == "litert_npu_int8" and "output_integer_quantized_tflite" in sig_params:
+            conv_kwargs["output_integer_quantized_tflite"] = True
         try:
-            onnx2tf.convert(
-                input_onnx_file_path=str(onnx_src),
-                output_folder_path=tf_dir,
-                non_verbose=True,
-            )
-        except TypeError:
+            onnx2tf.convert(**conv_kwargs)
+        except Exception as exc:
+            print(f"[Warn] onnx2tf opsi lanjutan gagal ({exc}); mencoba panggilan standar...")
             onnx2tf.convert(
                 input_onnx_file_path=str(onnx_src),
                 output_folder_path=tf_dir,
@@ -910,8 +951,7 @@ def finalize_onnx_target(
                 raise FileNotFoundError(f"onnx2tf tidak menghasilkan saved_model.pb maupun .tflite di {tf_dir}")
             is_int8 = args.target == "litert_npu_int8"
             is_fp16 = args.target == "litert_gpu_fp16"
-            precision = "INT8" if is_int8 else ("FP16" if is_fp16 else "FP32")
-            chosen = select_best_tflite_candidate(
+            chosen, precision = select_best_tflite_candidate(
                 emitted, is_int8, is_fp16, args.int8_mode, task, args.imgsz, labels, calib_images
             )
             shutil.copy2(chosen, dest_path)
