@@ -2,6 +2,7 @@ package com.example
 
 import com.example.data.SettingsRepository
 import com.example.engine.LetterboxTransform
+import com.example.engine.LiteRtEngineManager
 import com.example.engine.RawFrameMappingHelper
 import com.example.engine.TaskOutputDecoders
 import com.example.engine.VisionTrackerAndAnalytics
@@ -622,6 +623,37 @@ class VisionPipelineUnitTest {
         val (_, aEdgeJitter) = tracker.processFrame(listOf(justOutsideZone), movedLine, zone, nowMs = 2200L, enableTracking = true)
         assertEquals(0, aEdgeJitter.zoneEnterCount)
         assertEquals(0, aEdgeJitter.zoneExitCount)
+    }
+
+    @Test
+    fun liteRtLayoutResolution_prefersUnambiguousTensorShapeOverStaleManifest() {
+        // litert-torch NCHW [1, 3, 416, 416] must resolve to NCHW even if manifest says "NHWC"
+        assertTrue(
+            LiteRtEngineManager.resolveIsNchwLayout(
+                longArrayOf(1L, 3L, 416L, 416L),
+                manifestLayout = "NHWC",
+            )
+        )
+        // onnx2tf NHWC [1, 416, 416, 3] must resolve to NHWC even if manifest says "NCHW"
+        assertFalse(
+            LiteRtEngineManager.resolveIsNchwLayout(
+                longArrayOf(1L, 416L, 416L, 3L),
+                manifestLayout = "NCHW",
+            )
+        )
+        // Ambiguous / non-4D shapes still honor manifest hint
+        assertTrue(
+            LiteRtEngineManager.resolveIsNchwLayout(
+                longArrayOf(1L, 3L, 3L, 3L),
+                manifestLayout = "NCHW",
+            )
+        )
+        assertFalse(
+            LiteRtEngineManager.resolveIsNchwLayout(
+                longArrayOf(1L, 3L, 3L, 3L),
+                manifestLayout = "NHWC",
+            )
+        )
     }
 
     /**

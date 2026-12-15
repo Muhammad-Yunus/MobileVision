@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
-MV_CONVERTER_VERSION = 5
+MV_CONVERTER_VERSION = 6
 
 
 DEFAULT_COCO_80_LABELS = [
@@ -436,6 +436,58 @@ def _summarize_output(
     return max_prob, summary
 
 
+def _is_nchw_shape(shape: List[int]) -> bool:
+    return len(shape) == 4 and shape[1] in (1, 3) and shape[3] not in (1, 3)
+
+
+def inspect_tflite_export(model_path: Path) -> Tuple[str, str, str]:
+    """
+    Inspeksi layout input ('NCHW' / 'NHWC'), tipe tensor I/O, dan presisi sebenarnya
+    ('INT8' / 'FP16' / 'FP32') langsung dari file .tflite.
+    """
+    import numpy as np
+
+    interp = None
+    try:
+        from ai_edge_litert.interpreter import Interpreter  # type: ignore
+
+        interp = Interpreter(model_path=str(model_path))
+    except Exception:
+        try:
+            import tensorflow as tf
+
+            interp = tf.lite.Interpreter(model_path=str(model_path))
+        except Exception:
+            return "NHWC", "UNKNOWN", "FP32"
+
+    try:
+        interp.allocate_tensors()
+        in_details = interp.get_input_details()
+        if not in_details:
+            return "NHWC", "UNKNOWN", "FP32"
+        d0 = in_details[0]
+        in_shape = [int(x) for x in d0["shape"]]
+        layout = "NCHW" if _is_nchw_shape(in_shape) else "NHWC"
+        in_dtype = d0["dtype"]
+        io_type = (
+            "INT8" if in_dtype == np.int8 else
+            "UINT8" if in_dtype == np.uint8 else
+            "FLOAT16" if in_dtype == np.float16 else
+            "FLOAT32"
+        )
+        tensor_details = interp.get_tensor_details()
+        has_int8 = in_dtype in (np.int8, np.uint8) or any(
+            t.get("dtype") in (np.int8, np.uint8) for t in tensor_details
+        )
+        has_fp16 = in_dtype == np.float16 or any(
+            t.get("dtype") == np.float16 for t in tensor_details
+        )
+        precision = "INT8" if has_int8 else ("FP16" if has_fp16 else "FP32")
+        return layout, io_type, precision
+    except Exception:
+        return "NHWC", "UNKNOWN", "FP32"
+
+
 def verify_exported_model(
     model_path: Path,
     task: str,
@@ -472,13 +524,27 @@ def verify_exported_model(
             interp.allocate_tensors()
             in_details = interp.get_input_details()
             out_details = interp.get_output_details()
+            in_shape = [int(x) for x in in_details[0]["shape"]] if in_details else []
+            is_nchw_input = _is_nchw_shape(in_shape)
             if log_details:
                 print("[Verify LiteRT] Inputs :", [(d["name"], d["shape"].tolist(), str(d["dtype"]), d.get("quantization")) for d in in_details])
                 print("[Verify LiteRT] Outputs:", [(d["name"], d["shape"].tolist(), str(d["dtype"]), d.get("quantization")) for d in out_details])
+                if in_details:
+                    print(f"[Verify LiteRT] Layout terdeteksi: {'NCHW' if is_nchw_input else 'NHWC'}")
 
             if sample_img and in_details:
                 d0 = in_details[0]
-                arr = _load_sample_rgb_letterbox(sample_img, imgsz)[None, ...]
+                eff_h = in_shape[2] if (is_nchw_input and len(in_shape) == 4 and in_shape[2] > 0) else (
+                    in_shape[1] if (not is_nchw_input and len(in_shape) == 4 and in_shape[1] > 0) else imgsz
+                )
+                eff_w = in_shape[3] if (is_nchw_input and len(in_shape) == 4 and in_shape[3] > 0) else (
+                    in_shape[2] if (not is_nchw_input and len(in_shape) == 4 and in_shape[2] > 0) else imgsz
+                )
+                eff_size = eff_h if eff_h == eff_w and eff_h > 0 else imgsz
+                arr = _load_sample_rgb_letterbox(sample_img, eff_size)[None, ...]
+                if is_nchw_input:
+                    arr = np.transpose(arr, (0, 3, 1, 2))
+                arr = np.ascontiguousarray(arr)
                 dtype = d0["dtype"]
                 if dtype in (np.int8, np.uint8):
                     scale, zp = d0.get("quantization", (1.0, 0))
@@ -488,6 +554,8 @@ def verify_exported_model(
                         tensor_in = np.clip(q, -128, 127).astype(np.int8)
                     else:
                         tensor_in = np.clip(q, 0, 255).astype(np.uint8)
+                elif dtype == np.float16:
+                    tensor_in = arr.astype(np.float16)
                 else:
                     tensor_in = arr.astype(np.float32)
 
@@ -499,6 +567,8 @@ def verify_exported_model(
                     osc, ozp = out_d.get("quantization", (1.0, 0))
                     osc = osc if osc else 1.0
                     out_arr = (out_arr.astype(np.float32) - float(ozp)) * float(osc)
+                else:
+                    out_arr = out_arr.astype(np.float32)
                 max_prob, hits = _summarize_output(out_arr, task, labels)
                 if log_details:
                     print(f"[Verify LiteRT] Uji '{Path(sample_img).name}' -> max_conf={max_prob:.3f} | hits(>=0.20)={len(hits)} {hits[:4]}")
@@ -550,12 +620,17 @@ def select_best_tflite_candidate(
     labels: List[str],
     calib_images: List[str],
 ) -> Tuple[Path, str]:
-    def infer_precision_from_name(p: Path) -> str:
+    def infer_precision(p: Path) -> str:
         low = p.name.lower()
         if "int8" in low or "integer_quant" in low:
             return "INT8"
         if "float16" in low or "fp16" in low:
             return "FP16"
+        _, _, inspected_prec = inspect_tflite_export(p)
+        if inspected_prec != "FP32":
+            return inspected_prec
+        if is_int8:
+            return "INT8"
         return "FP32"
 
     probed: List[Tuple[Path, float]] = []
@@ -593,7 +668,7 @@ def select_best_tflite_candidate(
             print(f"[NPU INT8 Auto-Select] Memilih '{float_io_pair[0].name}' (FP32 I/O + INT8 internal untuk akurasi stabil).")
             return float_io_pair[0], "INT8"
         chosen_pair = full_pair or float_io_pair or pool[0]
-        return chosen_pair[0], infer_precision_from_name(chosen_pair[0])
+        return chosen_pair[0], infer_precision(chosen_pair[0])
 
     if is_fp16:
         fp16_pair = next(((c, s) for c, s in runnable if "float16" in c.name.lower()), None)
@@ -608,7 +683,7 @@ def select_best_tflite_candidate(
             return fp32_pair[0], "FP32"
 
     fp32_default = next(((c, s) for c, s in pool if "float32" in c.name.lower()), pool[0])
-    return fp32_default[0], infer_precision_from_name(fp32_default[0])
+    return fp32_default[0], infer_precision(fp32_default[0])
 
 
 def resolve_input_model_path(raw_input: str) -> Optional[Path]:
@@ -780,8 +855,13 @@ def convert_from_pytorch(args: argparse.Namespace, output_dir: Path, base_name: 
                 )
                 dest_path = output_dir / f"{base_name}_{args.target}_{args.imgsz}.tflite"
                 shutil.copy2(selected_path, dest_path)
+                detected_layout, detected_io, detected_prec = inspect_tflite_export(dest_path)
+                final_precision = "INT8" if (is_int8 and detected_prec == "INT8") else actual_precision
+                print(
+                    f"[Export] LiteRT siap: layout={detected_layout} | io={detected_io} | precision={final_precision}"
+                )
                 write_manifest_and_labels(
-                    dest_path, task, decoder, actual_precision, args.imgsz, "NHWC", labels
+                    dest_path, task, decoder, final_precision, args.imgsz, detected_layout, labels
                 )
                 return dest_path, task, labels, calib_images
             except Exception as exc:
@@ -956,7 +1036,8 @@ def finalize_onnx_target(
             )
             shutil.copy2(chosen, dest_path)
 
-        write_manifest_and_labels(dest_path, task, decoder, precision, args.imgsz, "NHWC", labels)
+        detected_layout, _, _ = inspect_tflite_export(dest_path)
+        write_manifest_and_labels(dest_path, task, decoder, precision, args.imgsz, detected_layout, labels)
         return dest_path
 
 

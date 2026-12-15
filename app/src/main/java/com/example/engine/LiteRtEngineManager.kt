@@ -2,6 +2,7 @@ package com.example.engine
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.util.Log
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.Environment
@@ -80,18 +81,12 @@ class LiteRtEngineManager(
             }
 
             val shape = primaryInput.shape
-            val isNchw = when {
-                manifest?.layout?.equals("NCHW", ignoreCase = true) == true -> true
-                manifest?.layout?.equals("NHWC", ignoreCase = true) == true -> false
-                shape.size == 4 && (shape[3] == 3L || shape[3] == 1L) -> false
-                shape.size == 4 && (shape[1] == 3L || shape[1] == 1L) -> true
-                else -> false
-            }
+            val isNchw = resolveIsNchwLayout(shape, manifest?.layout)
 
             val rawH = if (shape.size == 4) (if (isNchw) shape[2] else shape[1]) else 640L
             val rawW = if (shape.size == 4) (if (isNchw) shape[3] else shape[2]) else 640L
-            val inputWidth = manifest?.inputWidth ?: rawW.toInt().takeIf { it in 32..2048 } ?: 640
-            val inputHeight = manifest?.inputHeight ?: rawH.toInt().takeIf { it in 32..2048 } ?: 640
+            val inputWidth = rawW.toInt().takeIf { it in 32..2048 } ?: manifest?.inputWidth ?: 640
+            val inputHeight = rawH.toInt().takeIf { it in 32..2048 } ?: manifest?.inputHeight ?: 640
 
             val isFloatInput = primaryInput.dataType == "FLOAT"
             val isFloat16Input = primaryInput.dataType == "FLOAT16"
@@ -197,6 +192,7 @@ class LiteRtEngineManager(
     private enum class LiteRtPlanType {
         GPU_PURE,
         GPU_HYBRID,
+        GPU_HYBRID_SAFE,
         NPU_PURE,
         NPU_HYBRID,
         CPU_XNNPACK,
@@ -217,7 +213,7 @@ class LiteRtEngineManager(
         val hasGpu = Accelerator.GPU in available
         val hasNpu = Accelerator.NPU in available
 
-        val plans = ArrayList<LiteRtPlan>(5)
+        val plans = ArrayList<LiteRtPlan>(6)
         when (settings.executionProvider) {
             ExecutionProviderOption.AUTO -> {
                 if (hasNpu && isQuantized) {
@@ -226,6 +222,7 @@ class LiteRtEngineManager(
                 if (hasGpu) {
                     plans.add(LiteRtPlan(LiteRtPlanType.GPU_PURE, "LiteRT GPU FP16"))
                     plans.add(LiteRtPlan(LiteRtPlanType.GPU_HYBRID, "LiteRT GPU+CPU FP16"))
+                    plans.add(LiteRtPlan(LiteRtPlanType.GPU_HYBRID_SAFE, "LiteRT GPU+CPU"))
                 }
                 if (hasNpu && !isQuantized) {
                     plans.add(LiteRtPlan(LiteRtPlanType.NPU_HYBRID, "LiteRT NPU + CPU"))
@@ -237,6 +234,7 @@ class LiteRtEngineManager(
                 if (hasGpu) {
                     plans.add(LiteRtPlan(LiteRtPlanType.GPU_PURE, "LiteRT GPU FP16"))
                     plans.add(LiteRtPlan(LiteRtPlanType.GPU_HYBRID, "LiteRT GPU+CPU FP16"))
+                    plans.add(LiteRtPlan(LiteRtPlanType.GPU_HYBRID_SAFE, "LiteRT GPU+CPU"))
                 }
                 plans.add(LiteRtPlan(LiteRtPlanType.CPU_XNNPACK, "LiteRT XNNPACK (GPU Fallback)"))
             }
@@ -267,6 +265,7 @@ class LiteRtEngineManager(
             try {
                 return compileAndWarmUp(modelFile, plan, threads, cacheKey, useXnnpackCache = settings.executionProvider != ExecutionProviderOption.CPU)
             } catch (t: Throwable) {
+                Log.w(TAG, "LiteRT plan ${plan.label} failed for ${modelFile.name}: ${t.message}")
                 lastError = t
             }
         }
@@ -282,7 +281,8 @@ class LiteRtEngineManager(
     ): CompiledLiteRtBundle {
         val options = when (plan.type) {
             LiteRtPlanType.GPU_PURE -> CompiledModel.Options(Accelerator.GPU)
-            LiteRtPlanType.GPU_HYBRID -> CompiledModel.Options(Accelerator.GPU, Accelerator.CPU)
+            LiteRtPlanType.GPU_HYBRID,
+            LiteRtPlanType.GPU_HYBRID_SAFE -> CompiledModel.Options(Accelerator.GPU, Accelerator.CPU)
             LiteRtPlanType.NPU_PURE -> CompiledModel.Options(Accelerator.NPU)
             LiteRtPlanType.NPU_HYBRID -> CompiledModel.Options(Accelerator.NPU, Accelerator.CPU)
             LiteRtPlanType.CPU_XNNPACK -> CompiledModel.Options(Accelerator.CPU)
@@ -296,6 +296,10 @@ class LiteRtEngineManager(
                 modelCacheKey = cacheKey,
                 serializeProgramCache = true,
                 priority = CompiledModel.GpuOptions.Priority.HIGH,
+            )
+        } else if (plan.type == LiteRtPlanType.GPU_HYBRID_SAFE) {
+            options.gpuOptions = CompiledModel.GpuOptions(
+                precision = CompiledModel.GpuOptions.Precision.FP16,
             )
         }
 
@@ -553,6 +557,30 @@ class LiteRtEngineManager(
             outputs.size == 1 && outputs[0].shape.size == 2 && outputs[0].shape[1] > 10L ->
                 VisionTaskMode.CLASSIFICATION
             else -> VisionTaskMode.OBJECT_DETECTION
+        }
+    }
+
+    companion object {
+        private const val TAG = "LiteRtEngineManager"
+
+        /**
+         * Resolves NCHW vs NHWC giving precedence to unambiguous 4D FlatBuffer channel positions
+         * (e.g. `[1, 3, 416, 416]` from `litert-torch` vs `[1, 416, 416, 3]` from `onnx2tf`),
+         * so stale or mismatched `.json` manifests cannot corrupt tensor preprocessing.
+         */
+        internal fun resolveIsNchwLayout(shape: LongArray, manifestLayout: String?): Boolean {
+            if (shape.size == 4) {
+                val dim1IsChannels = shape[1] == 3L || shape[1] == 1L
+                val dim3IsChannels = shape[3] == 3L || shape[3] == 1L
+                if (dim1IsChannels && !dim3IsChannels) return true
+                if (dim3IsChannels && !dim1IsChannels) return false
+            }
+            return when {
+                manifestLayout?.equals("NCHW", ignoreCase = true) == true -> true
+                manifestLayout?.equals("NHWC", ignoreCase = true) == true -> false
+                shape.size == 4 && (shape[1] == 3L || shape[1] == 1L) -> true
+                else -> false
+            }
         }
     }
 }
