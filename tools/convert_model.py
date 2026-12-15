@@ -31,8 +31,12 @@ import os
 import shutil
 import sys
 import tempfile
+import traceback
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+
+MV_CONVERTER_VERSION = 4
 
 
 DEFAULT_COCO_80_LABELS = [
@@ -573,6 +577,55 @@ def select_best_tflite_candidate(
     return next((c for c in candidates if tag in c.name.lower()), candidates[0])
 
 
+def resolve_input_model_path(raw_input: str) -> Optional[Path]:
+    """Pastikan path input model (.pt / .onnx) ditemukan, termasuk bobot bawaan Ultralytics."""
+    candidate = Path(raw_input)
+    if candidate.is_file():
+        return candidate
+
+    if candidate.suffix.lower() == ".pt":
+        try:
+            from ultralytics import YOLO
+            from ultralytics.utils import SETTINGS
+
+            wdir = Path(str(SETTINGS.get("weights_dir", ".")))
+            if (wdir / candidate.name).is_file():
+                return wdir / candidate.name
+
+            if not os.path.isabs(raw_input) and len(candidate.parts) == 1:
+                print(f"[Input] Mengunduh / menyelesaikan bobot Ultralytics: {raw_input} ...")
+                y = YOLO(raw_input)
+                ckpt_p = getattr(y, "ckpt_path", None)
+                if ckpt_p and Path(str(ckpt_p)).is_file():
+                    return Path(str(ckpt_p))
+                if (wdir / candidate.name).is_file():
+                    return wdir / candidate.name
+                if candidate.is_file():
+                    return candidate
+        except Exception as exc:
+            print(f"[Warn] Gagal menyelesaikan path Ultralytics '{raw_input}': {exc}")
+
+    return None
+
+
+def export_ultralytics_onnx(yolo, imgsz: int) -> Path:
+    """Ekspor model Ultralytics ke FP32 ONNX statis dengan fallback jika simplify/opset gagal."""
+    attempts = [
+        {"format": "onnx", "imgsz": imgsz, "simplify": True, "dynamic": False, "half": False},
+        {"format": "onnx", "imgsz": imgsz, "opset": 17, "simplify": False, "dynamic": False, "half": False},
+    ]
+    last_exc: Optional[Exception] = None
+    for idx, kwargs in enumerate(attempts, start=1):
+        try:
+            print(f"[Export] Mengekspor ONNX dasar (percobaan {idx}/{len(attempts)}) imgsz={imgsz}...")
+            return Path(str(yolo.export(**kwargs)))
+        except Exception as exc:
+            last_exc = exc
+            print(f"[Warn] Ekspor ONNX percobaan {idx} gagal: {exc}")
+    assert last_exc is not None
+    raise last_exc
+
+
 def convert_from_pytorch(args: argparse.Namespace, output_dir: Path, base_name: str) -> Tuple[Path, str, List[str], List[str]]:
     from ultralytics import YOLO
 
@@ -665,12 +718,23 @@ def convert_from_pytorch(args: argparse.Namespace, output_dir: Path, base_name: 
                 export_kwargs["data"] = export_data_yaml
 
             print(f"[Export] Mengekspor LiteRT (.tflite) target={args.target} precision={precision} imgsz={args.imgsz}...")
-            exported_path = Path(yolo.export(**export_kwargs))
-            if exported_path.is_dir():
-                candidates = sorted(exported_path.glob("*.tflite"))
+            try:
+                raw_exported = yolo.export(**export_kwargs)
+                if not raw_exported:
+                    raise RuntimeError("yolo.export(format='tflite') mengembalikan path kosong.")
+                exported_path = Path(str(raw_exported))
+                if exported_path.is_dir():
+                    candidates = sorted(exported_path.glob("*.tflite"))
+                elif exported_path.is_file():
+                    sibling_tflites = sorted(exported_path.parent.glob("*.tflite"))
+                    candidates = sibling_tflites if (is_int8 and len(sibling_tflites) > 1) else [exported_path]
+                else:
+                    raise FileNotFoundError(f"Hasil ekspor TFLite tidak ditemukan di: {exported_path}")
+
                 if not candidates:
                     raise FileNotFoundError(f"Tidak ditemukan file .tflite di {exported_path}")
-                exported_path = select_best_tflite_candidate(
+
+                selected_path = select_best_tflite_candidate(
                     candidates=candidates,
                     is_int8=is_int8,
                     is_fp16=is_fp16,
@@ -680,25 +744,25 @@ def convert_from_pytorch(args: argparse.Namespace, output_dir: Path, base_name: 
                     labels=labels,
                     calib_images=calib_images,
                 )
-            dest_path = output_dir / f"{base_name}_{args.target}_{args.imgsz}.tflite"
-            shutil.copy2(exported_path, dest_path)
-            write_manifest_and_labels(
-                dest_path, task, decoder, precision, args.imgsz, "NHWC", labels
-            )
-            return dest_path, task, labels, calib_images
+                dest_path = output_dir / f"{base_name}_{args.target}_{args.imgsz}.tflite"
+                shutil.copy2(selected_path, dest_path)
+                write_manifest_and_labels(
+                    dest_path, task, decoder, precision, args.imgsz, "NHWC", labels
+                )
+                return dest_path, task, labels, calib_images
+            except Exception as exc:
+                print(
+                    f"[Warn] Ekspor langsung Ultralytics TFLite gagal ({exc}). "
+                    f"Beralih ke fallback aman: PyTorch -> ONNX -> onnx2tf -> TFLiteConverter..."
+                )
+                exported_onnx = export_ultralytics_onnx(yolo, args.imgsz)
+                dest = finalize_onnx_target(
+                    exported_onnx, args, output_dir, base_name, task, decoder, labels, calib_images
+                )
+                return dest, task, labels, calib_images
 
         # Ekspor ONNX FP32 dasar terlebih dahulu (aman di CPU maupun GPU), lalu kuantisasi / konversi FP16
-        print(f"[Export] Mengekspor ONNX dasar imgsz={args.imgsz} opset=18...")
-        exported_onnx = Path(
-            yolo.export(
-                format="onnx",
-                imgsz=args.imgsz,
-                opset=18,
-                simplify=True,
-                dynamic=False,
-                half=False,
-            )
-        )
+        exported_onnx = export_ultralytics_onnx(yolo, args.imgsz)
         dest = finalize_onnx_target(
             exported_onnx, args, output_dir, base_name, task, decoder, labels, calib_images
         )
@@ -792,42 +856,66 @@ def finalize_onnx_target(
 
     with tempfile.TemporaryDirectory(prefix="mv_onnx2tf_") as tf_dir:
         print(f"[Convert] Mengonversi .onnx -> SavedModel -> LiteRT (.tflite) via onnx2tf...")
-        onnx2tf.convert(
-            input_onnx_file_path=str(onnx_src),
-            output_folder_path=tf_dir,
-            non_verbose=True,
-        )
-        converter = tf.lite.TFLiteConverter.from_saved_model(tf_dir)
-        converter.optimizations = [tf.lite.Optimize.DEFAULT]
+        try:
+            onnx2tf.convert(
+                input_onnx_file_path=str(onnx_src),
+                output_folder_path=tf_dir,
+                non_verbose=True,
+            )
+        except TypeError:
+            onnx2tf.convert(
+                input_onnx_file_path=str(onnx_src),
+                output_folder_path=tf_dir,
+            )
+
+        dest_path = output_dir / f"{base_name}_{args.target}_{args.imgsz}.tflite"
         precision = "FP32"
 
-        if args.target == "litert_gpu_fp16":
-            converter.target_spec.supported_types = [tf.float16]
-            precision = "FP16"
-        elif args.target == "litert_npu_int8":
-            precision = "INT8"
-            rep_imgs = calib_images or find_builtin_sample_images()
-            if rep_imgs:
-                from PIL import Image
+        saved_model_pb = Path(tf_dir) / "saved_model.pb"
+        if saved_model_pb.is_file():
+            converter = tf.lite.TFLiteConverter.from_saved_model(tf_dir)
+            converter.optimizations = [tf.lite.Optimize.DEFAULT]
 
-                def representative_dataset():
-                    for p in rep_imgs:
-                        with Image.open(p) as im:
-                            rgb = im.convert("RGB").resize((args.imgsz, args.imgsz))
-                            arr = (np.asarray(rgb, dtype=np.float32) / 255.0)[None, ...]
-                            yield [np.ascontiguousarray(arr, dtype=np.float32)]
+            if args.target == "litert_gpu_fp16":
+                converter.target_spec.supported_types = [tf.float16]
+                precision = "FP16"
+            elif args.target == "litert_npu_int8":
+                precision = "INT8"
+                rep_imgs = calib_images or find_builtin_sample_images()
+                if rep_imgs:
+                    from PIL import Image
 
-                converter.representative_dataset = representative_dataset
-                converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
-                converter.inference_input_type = tf.int8
-                # Jaga output tetap FLOAT32 agar skor kelas [0..1] tidak terpotong skala bbox [0..640] pada model ONNX
-                converter.inference_output_type = tf.float32
-            else:
-                print("[Warn] --calib-dir kosong; memakai dynamic range INT8 TFLite.")
+                    def representative_dataset():
+                        for p in rep_imgs:
+                            with Image.open(p) as im:
+                                rgb = im.convert("RGB").resize((args.imgsz, args.imgsz))
+                                arr = (np.asarray(rgb, dtype=np.float32) / 255.0)[None, ...]
+                                yield [np.ascontiguousarray(arr, dtype=np.float32)]
 
-        tflite_bytes = converter.convert()
-        dest_path = output_dir / f"{base_name}_{args.target}_{args.imgsz}.tflite"
-        dest_path.write_bytes(tflite_bytes)
+                    converter.representative_dataset = representative_dataset
+                    if args.int8_mode != "float_io":
+                        converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+                        converter.inference_input_type = tf.int8
+                        converter.inference_output_type = (
+                            tf.int8 if args.int8_mode == "full_int8" else tf.float32
+                        )
+                else:
+                    print("[Warn] --calib-dir kosong; memakai dynamic range INT8 TFLite.")
+
+            tflite_bytes = converter.convert()
+            dest_path.write_bytes(tflite_bytes)
+        else:
+            emitted = sorted(Path(tf_dir).glob("*.tflite"))
+            if not emitted:
+                raise FileNotFoundError(f"onnx2tf tidak menghasilkan saved_model.pb maupun .tflite di {tf_dir}")
+            is_int8 = args.target == "litert_npu_int8"
+            is_fp16 = args.target == "litert_gpu_fp16"
+            precision = "INT8" if is_int8 else ("FP16" if is_fp16 else "FP32")
+            chosen = select_best_tflite_candidate(
+                emitted, is_int8, is_fp16, args.int8_mode, task, args.imgsz, labels, calib_images
+            )
+            shutil.copy2(chosen, dest_path)
+
         write_manifest_and_labels(dest_path, task, decoder, precision, args.imgsz, "NHWC", labels)
         return dest_path
 
@@ -871,11 +959,13 @@ def convert_from_onnx(args: argparse.Namespace, output_dir: Path, base_name: str
 
 def main() -> int:
     args = parse_args()
-    input_path = Path(args.input)
-    if not input_path.is_file():
-        print(f"Error: file input tidak ditemukan: {input_path}", file=sys.stderr)
+    resolved_input = resolve_input_model_path(args.input)
+    if resolved_input is None or not resolved_input.is_file():
+        print(f"Error: file input tidak ditemukan: {args.input}", file=sys.stdout, flush=True)
         return 1
 
+    args.input = str(resolved_input)
+    input_path = resolved_input
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     base_name = args.name or input_path.stem
@@ -885,7 +975,7 @@ def main() -> int:
     elif input_path.suffix.lower() == ".onnx":
         out_model, task, labels, calib_images = convert_from_onnx(args, output_dir, base_name)
     else:
-        print(f"Error: ekstensi '{input_path.suffix}' tidak didukung. Gunakan .pt atau .onnx.", file=sys.stderr)
+        print(f"Error: ekstensi '{input_path.suffix}' tidak didukung. Gunakan .pt atau .onnx.", file=sys.stdout, flush=True)
         return 1
 
     if not args.skip_verify:
@@ -901,4 +991,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception:
+        traceback.print_exc(file=sys.stdout)
+        sys.stdout.flush()
+        raise SystemExit(1)
