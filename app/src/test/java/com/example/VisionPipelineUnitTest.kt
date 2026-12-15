@@ -8,11 +8,13 @@ import com.example.engine.VisionTrackerAndAnalytics
 import com.example.model.DetectionResult
 import com.example.model.ExecutionProviderOption
 import com.example.model.LineCrossingConfig
+import com.example.model.LineDirectionMode
 import com.example.model.NormalizedBox
 import com.example.model.NormalizedPoint
 import com.example.model.OnnxModelMetadata
 import com.example.model.RuntimeSettings
 import com.example.model.VisionTaskMode
+import com.example.model.ZoneDirectionMode
 import com.example.model.ZonePolygonConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -500,6 +502,126 @@ class VisionPipelineUnitTest {
             "https://colab.research.google.com/drive/1AbCdEfGhIjKlMnOpQrStUvWxYz",
             SettingsRepository.resolveColabNotebookUrl("https://colab.research.google.com/drive/1AbCdEfGhIjKlMnOpQrStUvWxYz"),
         )
+    }
+
+    @Test
+    fun tracker_respectsLineZoneTogglesAndDirectionalModes() {
+        val tracker = VisionTrackerAndAnalytics()
+        val lineBase = LineCrossingConfig(
+            enabled = true,
+            start = NormalizedPoint(0.1f, 0.5f),
+            end = NormalizedPoint(0.9f, 0.5f),
+            directionMode = LineDirectionMode.IN_ONLY,
+            flipDirection = false,
+        )
+        val zoneDisabled = ZonePolygonConfig(
+            enabled = false,
+            vertices = listOf(
+                NormalizedPoint(0.2f, 0.6f),
+                NormalizedPoint(0.8f, 0.6f),
+                NormalizedPoint(0.8f, 0.9f),
+                NormalizedPoint(0.2f, 0.9f),
+            ),
+        )
+
+        val above = listOf(DetectionResult(NormalizedBox(0.4f, 0.35f, 0.6f, 0.45f), "person", 0, 0.9f))
+        val below = listOf(DetectionResult(NormalizedBox(0.4f, 0.62f, 0.6f, 0.78f), "person", 0, 0.9f))
+
+        // 1) Cross IN (downward): IN_ONLY counts +1, Zone disabled keeps inZone=false & occupancy=0
+        tracker.processFrame(above, lineBase, zoneDisabled, nowMs = 1000L, enableTracking = true)
+        val (dIn, aIn) = tracker.processFrame(below, lineBase, zoneDisabled, nowMs = 2000L, enableTracking = true)
+        assertFalse(dIn.first().inZone)
+        assertEquals(1, aIn.lineCrossIn)
+        assertEquals(0, aIn.lineCrossOut)
+        assertEquals(1, aIn.totalLineCross)
+        assertEquals(0, aIn.zoneOccupancy)
+
+        // 2) Cross back upward (OUT) while IN_ONLY -> OUT is ignored
+        val (_, aStillInOnly) = tracker.processFrame(above, lineBase, zoneDisabled, nowMs = 3000L, enableTracking = true)
+        assertEquals(1, aStillInOnly.lineCrossIn)
+        assertEquals(0, aStillInOnly.lineCrossOut)
+        assertEquals(1, aStillInOnly.totalLineCross)
+
+        // 3) Flip line direction + OUT_ONLY: moving downward now counts as OUT
+        val flippedOutLine = lineBase.copy(directionMode = LineDirectionMode.OUT_ONLY, flipDirection = true)
+        val (_, aFlippedOut) = tracker.processFrame(below, flippedOutLine, zoneDisabled, nowMs = 4000L, enableTracking = true)
+        assertEquals(1, aFlippedOut.lineCrossOut)
+        assertEquals(1, aFlippedOut.totalLineCross)
+
+        // 4) Zone Counting ENTER_AND_EXIT while Line is disabled
+        tracker.resetAnalytics()
+        val lineDisabled = lineBase.copy(enabled = false)
+        val zoneBoth = zoneDisabled.copy(enabled = true, directionMode = ZoneDirectionMode.ENTER_AND_EXIT)
+        tracker.processFrame(above, lineDisabled, zoneBoth, nowMs = 5000L, enableTracking = true)
+        val (dEntered, aEntered) = tracker.processFrame(below, lineDisabled, zoneBoth, nowMs = 6000L, enableTracking = true)
+        assertTrue(dEntered.first().inZone)
+        assertEquals(0, aEntered.totalLineCross)
+        assertEquals(1, aEntered.zoneOccupancy)
+        assertEquals(1, aEntered.zoneEnterCount)
+        assertEquals(0, aEntered.zoneExitCount)
+        assertEquals(1, aEntered.totalZoneEvents)
+
+        val (dExited, aExited) = tracker.processFrame(above, lineDisabled, zoneBoth, nowMs = 8000L, enableTracking = true)
+        assertFalse(dExited.first().inZone)
+        assertEquals(0, aExited.zoneOccupancy)
+        assertEquals(1, aExited.zoneEnterCount)
+        assertEquals(1, aExited.zoneExitCount)
+        assertEquals(2, aExited.totalZoneEvents)
+        assertEquals(2, aExited.zoneDwellAvgSec)
+    }
+
+    @Test
+    fun tracker_suppressesLineAndZoneJitterAndPreservesMatchedTracksWhenOlderTrackExpires() {
+        val tracker = VisionTrackerAndAnalytics()
+        val line = LineCrossingConfig(
+            enabled = true,
+            start = NormalizedPoint(0.24f, 0.50f),
+            end = NormalizedPoint(0.76f, 0.50f),
+        )
+        val zone = ZonePolygonConfig(
+            enabled = true,
+            vertices = listOf(
+                NormalizedPoint(0.25f, 0.60f),
+                NormalizedPoint(0.75f, 0.60f),
+                NormalizedPoint(0.75f, 0.85f),
+                NormalizedPoint(0.25f, 0.85f),
+            ),
+        )
+
+        // Default portrait 20:9 FILL_CENTER safe bounds (visible X ~ 0.20..0.80)
+        assertTrue(line.start.x in 0.20f..0.80f)
+        assertTrue(line.end.x in 0.20f..0.80f)
+        assertTrue(zone.vertices.all { it.x in 0.20f..0.80f })
+
+        // Spawn Track 0 (left) and Track 1 (center, near line at y=0.50)
+        val leftObj = DetectionResult(NormalizedBox(0.22f, 0.20f, 0.30f, 0.32f), "person", 0, 0.9f)
+        val centerTop = DetectionResult(NormalizedBox(0.45f, 0.45f, 0.55f, 0.54f), "person", 0, 0.9f) // cy=0.495
+        val centerBot = DetectionResult(NormalizedBox(0.45f, 0.46f, 0.55f, 0.55f), "person", 0, 0.9f) // cy=0.505
+        val (d0, _) = tracker.processFrame(listOf(leftObj, centerTop), line, zone, nowMs = 100L, enableTracking = true)
+        val track1Id = d0[1].trackId
+
+        // Track 0 disappears while Track 1 jitters across y=0.50 (+-0.005 < deadband 0.012) for 15 frames.
+        // Removing expired Track 0 at index 0 MUST NOT corrupt or drop Track 1!
+        for (frame in 1..15) {
+            val jitterDet = if (frame % 2 == 0) centerTop else centerBot
+            val (d, a) = tracker.processFrame(listOf(jitterDet), line, zone, nowMs = 100L + frame * 50L, enableTracking = true)
+            assertEquals("Track 1 must keep its ID after Track 0 expires", track1Id, d.first().trackId)
+            assertEquals("Stationary jitter across line must not increment crossings", 0, a.totalLineCross)
+        }
+
+        // Dragging the line across a stationary track must re-anchor without triggering fake crossings
+        val movedLine = line.copy(start = NormalizedPoint(0.24f, 0.30f), end = NormalizedPoint(0.76f, 0.30f))
+        val (_, aAfterMove) = tracker.processFrame(listOf(centerBot), movedLine, zone, nowMs = 1500L, enableTracking = true)
+        assertEquals(0, aAfterMove.totalLineCross)
+
+        // Single-frame edge jitter on zone boundary (cy=0.597 -> 0.603 -> 0.597, < 0.008 hysteresis) must not count enter+exit
+        val justOutsideZone = DetectionResult(NormalizedBox(0.45f, 0.547f, 0.55f, 0.647f), "person", 0, 0.9f) // cy=0.597
+        val justInsideZone = DetectionResult(NormalizedBox(0.45f, 0.553f, 0.55f, 0.653f), "person", 0, 0.9f) // cy=0.603
+        tracker.processFrame(listOf(justOutsideZone), movedLine, zone, nowMs = 2000L, enableTracking = true)
+        tracker.processFrame(listOf(justInsideZone), movedLine, zone, nowMs = 2100L, enableTracking = true)
+        val (_, aEdgeJitter) = tracker.processFrame(listOf(justOutsideZone), movedLine, zone, nowMs = 2200L, enableTracking = true)
+        assertEquals(0, aEdgeJitter.zoneEnterCount)
+        assertEquals(0, aEdgeJitter.zoneExitCount)
     }
 
     /**

@@ -184,6 +184,16 @@ fun MobileVisionApp(
                     onEnrollFaceFromCurrent = viewModel::enrollFaceFromCurrentViewport,
                     onEnrollFaceFromUri = viewModel::enrollFaceFromPhotoUri,
                     onRemoveFace = viewModel::removeEnrolledFace,
+                    onDragZoneVertex = viewModel::updateZoneVertex,
+                    onDragLineEndpoint = viewModel::updateLineEndpoint,
+                    onToggleLineZoneSheet = viewModel::toggleCameraLineZoneSheet,
+                    onSelectCountingPreset = viewModel::selectCountingPreset,
+                    onLineEnabledChange = viewModel::setLineEnabled,
+                    onZoneEnabledChange = viewModel::setZoneEnabled,
+                    onLineDirectionChange = viewModel::updateLineDirectionMode,
+                    onToggleLineFlip = viewModel::toggleLineFlipDirection,
+                    onZoneDirectionChange = viewModel::updateZoneDirectionMode,
+                    onResetLineZoneGeometry = viewModel::resetAnalyticsAndGeometry,
                 )
             }
 
@@ -194,6 +204,14 @@ fun MobileVisionApp(
                     onCameraImage = viewModel::submitCameraFrame,
                     onCameraError = {},
                     onDragZoneVertex = viewModel::updateZoneVertex,
+                    onDragLineEndpoint = viewModel::updateLineEndpoint,
+                    onToggleLineZoneSheet = viewModel::toggleAnalyticsLineZoneSheet,
+                    onSelectCountingPreset = viewModel::selectCountingPreset,
+                    onLineEnabledChange = viewModel::setLineEnabled,
+                    onZoneEnabledChange = viewModel::setZoneEnabled,
+                    onLineDirectionChange = viewModel::updateLineDirectionMode,
+                    onToggleLineFlip = viewModel::toggleLineFlipDirection,
+                    onZoneDirectionChange = viewModel::updateZoneDirectionMode,
                     onResetAnalytics = viewModel::resetAnalyticsAndGeometry,
                     onPickStaticImage = viewModel::selectStaticImage,
                 )

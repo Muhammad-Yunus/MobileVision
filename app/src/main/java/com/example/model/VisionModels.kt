@@ -188,19 +188,43 @@ data class DetectionResult(
     }
 }
 
+enum class LineDirectionMode(
+    val label: String,
+    val shortLabel: String,
+) {
+    BIDIRECTIONAL("Both (IN & OUT)", "Both"),
+    IN_ONLY("IN Only", "IN Only"),
+    OUT_ONLY("OUT Only", "OUT Only"),
+}
+
+enum class ZoneDirectionMode(
+    val label: String,
+    val shortLabel: String,
+) {
+    ENTER_AND_EXIT("Enter & Exit", "Both"),
+    ENTER_ONLY("Enter Only", "Enter"),
+    EXIT_ONLY("Exit Only", "Exit"),
+    OCCUPANCY_ONLY("Inside Only", "Inside"),
+}
+
 data class LineCrossingConfig(
-    val start: NormalizedPoint = NormalizedPoint(0.14f, 0.53f),
-    val end: NormalizedPoint = NormalizedPoint(0.86f, 0.42f),
+    val enabled: Boolean = true,
+    val start: NormalizedPoint = NormalizedPoint(0.24f, 0.48f),
+    val end: NormalizedPoint = NormalizedPoint(0.76f, 0.42f),
+    val directionMode: LineDirectionMode = LineDirectionMode.BIDIRECTIONAL,
+    val flipDirection: Boolean = false,
 )
 
 data class ZonePolygonConfig(
+    val enabled: Boolean = true,
     val name: String = "ZONE A",
     val subtitle: String = "Entrance Area",
+    val directionMode: ZoneDirectionMode = ZoneDirectionMode.ENTER_AND_EXIT,
     val vertices: List<NormalizedPoint> = listOf(
-        NormalizedPoint(0.32f, 0.57f),
+        NormalizedPoint(0.32f, 0.56f),
         NormalizedPoint(0.68f, 0.54f),
-        NormalizedPoint(0.87f, 0.72f),
-        NormalizedPoint(0.18f, 0.74f),
+        NormalizedPoint(0.75f, 0.72f),
+        NormalizedPoint(0.25f, 0.74f),
     ),
 )
 
@@ -210,6 +234,9 @@ data class AnalyticsSnapshot(
     val lineCrossOut: Int = 0,
     val totalLineCross: Int = 0,
     val zoneOccupancy: Int = 0,
+    val zoneEnterCount: Int = 0,
+    val zoneExitCount: Int = 0,
+    val totalZoneEvents: Int = 0,
     val zoneDwellAvgSec: Int = 0,
     val totalCounted: Int = 0,
     val staticCountLabel: String = "Objects",

@@ -74,14 +74,21 @@ import coil.compose.AsyncImage
 import com.example.camera.CameraPreviewViewport
 import com.example.model.FaceEnrollment
 import com.example.model.InputSourceMode
+import com.example.model.LineCrossingConfig
+import com.example.model.LineDirectionMode
+import com.example.model.NormalizedPoint
 import com.example.model.VisionOverlayState
 import com.example.model.VisionTaskMode
+import com.example.model.ZoneDirectionMode
+import com.example.model.ZonePolygonConfig
 import com.example.ui.VisionUiState
 import com.example.ui.components.FloatingVisionHeaderCard
 import com.example.ui.components.IosGlassSurface
+import com.example.ui.components.LineZoneControlCard
 import com.example.ui.components.VisionOverlayCanvas
 import com.example.ui.components.VisionScreenBackdrop
 import com.example.ui.theme.MonoMetricStyle
+import com.example.ui.theme.VisionAmber
 import com.example.ui.theme.VisionBorderBright
 import com.example.ui.theme.VisionCyan
 import com.example.ui.theme.VisionEmerald
@@ -108,6 +115,16 @@ fun CameraVisionScreen(
     onEnrollFaceFromCurrent: (String) -> Unit,
     onEnrollFaceFromUri: (String, Uri) -> Unit,
     onRemoveFace: (String) -> Unit,
+    onDragZoneVertex: (Int, NormalizedPoint) -> Unit,
+    onDragLineEndpoint: (Int, NormalizedPoint) -> Unit,
+    onToggleLineZoneSheet: (Boolean?) -> Unit,
+    onSelectCountingPreset: (Boolean, Boolean) -> Unit,
+    onLineEnabledChange: (Boolean) -> Unit,
+    onZoneEnabledChange: (Boolean) -> Unit,
+    onLineDirectionChange: (LineDirectionMode) -> Unit,
+    onToggleLineFlip: () -> Unit,
+    onZoneDirectionChange: (ZoneDirectionMode) -> Unit,
+    onResetLineZoneGeometry: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -180,6 +197,8 @@ fun CameraVisionScreen(
             }
 
             // 2. Hardware-accelerated Draw-phase Computer Vision Canvas Overlay
+            val showLineOrZoneOverlay = state.activeTaskMode == VisionTaskMode.LINE_CROSSING ||
+                state.cameraLineZoneOverlayEnabled
             VisionOverlayCanvas(
                 overlayStateFlow = overlayState,
                 staticSourceWidth = state.staticImageWidth.coerceAtLeast(1),
@@ -187,9 +206,11 @@ fun CameraVisionScreen(
                 isFillCenter = state.inputSourceMode == InputSourceMode.LIVE_CAMERA,
                 taskMode = state.activeTaskMode,
                 showTrajectories = state.settings.showTrajectories,
-                showZoneAndLine = state.activeTaskMode == VisionTaskMode.LINE_CROSSING,
+                showZoneAndLine = showLineOrZoneOverlay,
                 lineConfig = state.lineConfig,
                 zoneConfig = state.zoneConfig,
+                onDragZoneVertex = onDragZoneVertex,
+                onDragLineEndpoint = onDragLineEndpoint,
                 modifier = Modifier.fillMaxSize(),
             )
 
@@ -260,12 +281,62 @@ fun CameraVisionScreen(
                         }
                     }
 
-                    if (state.activeTaskMode == VisionTaskMode.FACE_RECOGNITION ||
-                        state.activeTaskMode == VisionTaskMode.TRACKING ||
-                        state.activeTaskMode == VisionTaskMode.LINE_CROSSING
-                    ) {
-                        LiveTrackingPill(overlayState = overlayState)
+                    val lineZoneActive = showLineOrZoneOverlay &&
+                        (state.lineConfig.enabled || state.zoneConfig.enabled)
+                    val lineZoneBadge = when {
+                        !lineZoneActive -> "Line & Zone"
+                        state.lineConfig.enabled && state.zoneConfig.enabled -> "Line & Zone"
+                        state.lineConfig.enabled -> "Line Only"
+                        else -> "Zone Only"
                     }
+                    IosGlassSurface(
+                        shape = RoundedCornerShape(12.dp),
+                        baseAlpha = if (state.showCameraLineZoneSheet || lineZoneActive) 0.68f else 0.56f,
+                        tintColor = if (state.showCameraLineZoneSheet) Color(0xFF365370) else null,
+                        accentBorderColor = when {
+                            state.showCameraLineZoneSheet -> VisionCyan
+                            lineZoneActive && !state.lineConfig.enabled -> VisionAmber
+                            lineZoneActive -> VisionCyan
+                            else -> null
+                        },
+                        overCamera = true,
+                        elevation = 8.dp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onToggleLineZoneSheet(null) }
+                            .testTag("chip_toggle_line_zone_sheet"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = VisionIcons.ShowChart,
+                                contentDescription = "Configure line and zone",
+                                tint = if (lineZoneActive && !state.lineConfig.enabled) VisionAmber else VisionCyan,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = lineZoneBadge,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = VisionTextPrimary,
+                            )
+                        }
+                    }
+                }
+
+                if (state.activeTaskMode == VisionTaskMode.FACE_RECOGNITION ||
+                    state.activeTaskMode == VisionTaskMode.TRACKING ||
+                    showLineOrZoneOverlay
+                ) {
+                    LiveTrackingPill(
+                        overlayState = overlayState,
+                        lineConfig = state.lineConfig,
+                        zoneConfig = state.zoneConfig,
+                        showLineZoneStats = showLineOrZoneOverlay,
+                        modifier = Modifier.align(Alignment.End),
+                    )
                 }
 
                 LiveTopClassificationBanner(
@@ -283,6 +354,21 @@ fun CameraVisionScreen(
                     .padding(start = 14.dp, end = 14.dp, bottom = 92.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                AnimatedVisibility(visible = state.showCameraLineZoneSheet) {
+                    LineZoneControlCard(
+                        lineConfig = state.lineConfig,
+                        zoneConfig = state.zoneConfig,
+                        onSelectPreset = onSelectCountingPreset,
+                        onLineEnabledChange = onLineEnabledChange,
+                        onZoneEnabledChange = onZoneEnabledChange,
+                        onLineDirectionChange = onLineDirectionChange,
+                        onToggleLineFlip = onToggleLineFlip,
+                        onZoneDirectionChange = onZoneDirectionChange,
+                        onResetGeometry = onResetLineZoneGeometry,
+                        onClose = { onToggleLineZoneSheet(false) },
+                    )
+                }
+
                 AnimatedVisibility(
                     visible = state.activeTaskMode == VisionTaskMode.FACE_RECOGNITION && state.showFaceGallerySheet,
                 ) {
@@ -423,18 +509,38 @@ private fun LiveCameraHeaderCard(
 @Composable
 private fun LiveTrackingPill(
     overlayState: StateFlow<VisionOverlayState>,
+    lineConfig: LineCrossingConfig,
+    zoneConfig: ZonePolygonConfig,
+    showLineZoneStats: Boolean,
+    modifier: Modifier = Modifier,
 ) {
     val overlay by overlayState.collectAsStateWithLifecycle()
+    val a = overlay.analytics
+    val summaryText = buildString {
+        append("Tracked: ${a.trackedCount}")
+        if (showLineZoneStats && lineConfig.enabled) {
+            append(" | Cross: ${a.totalLineCross}")
+        }
+        if (showLineZoneStats && zoneConfig.enabled) {
+            append(" | Zone: ${a.zoneOccupancy}")
+            if (zoneConfig.directionMode != ZoneDirectionMode.OCCUPANCY_ONLY) {
+                append(" (${a.totalZoneEvents})")
+            }
+        }
+    }
     IosGlassSurface(
         shape = RoundedCornerShape(12.dp),
         baseAlpha = 0.56f,
         overCamera = true,
         elevation = 8.dp,
+        modifier = modifier,
     ) {
         Text(
-            text = "Tracked: ${overlay.analytics.trackedCount} | Total Cross: ${overlay.analytics.totalLineCross}",
+            text = summaryText,
             style = MonoMetricStyle,
             color = VisionTextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
         )
     }

@@ -21,6 +21,7 @@ import com.example.model.FaceEnrollment
 import com.example.model.InferenceMetrics
 import com.example.model.InputSourceMode
 import com.example.model.LineCrossingConfig
+import com.example.model.LineDirectionMode
 import com.example.model.NormalizedBox
 import com.example.model.NormalizedPoint
 import com.example.model.OnnxModelMetadata
@@ -28,11 +29,14 @@ import com.example.model.RecentModelEntry
 import com.example.model.RuntimeSettings
 import com.example.model.VisionOverlayState
 import com.example.model.VisionTaskMode
+import com.example.model.ZoneDirectionMode
 import com.example.model.ZonePolygonConfig
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -56,6 +60,9 @@ data class VisionUiState(
     val analytics: AnalyticsSnapshot = AnalyticsSnapshot(),
     val lineConfig: LineCrossingConfig = LineCrossingConfig(),
     val zoneConfig: ZonePolygonConfig = ZonePolygonConfig(),
+    val cameraLineZoneOverlayEnabled: Boolean = false,
+    val showCameraLineZoneSheet: Boolean = false,
+    val showAnalyticsLineZoneSheet: Boolean = false,
     val enrolledFaces: List<FaceEnrollment> = emptyList(),
     val settings: RuntimeSettings = RuntimeSettings(),
     val availableProviders: List<String> = emptyList(),
@@ -112,6 +119,7 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
     @Volatile
     private var analyticsPreviewEnabled: Boolean = false
     private var lastThumbnailUpdateMs: Long = 0L
+    private var debouncedStaticJob: Job? = null
 
     val modelsDirectoryPath: String
         get() = modelRepository.modelsDir.absolutePath
@@ -206,12 +214,13 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
 
             val state = _uiState.value
             if (state.inputSourceMode == InputSourceMode.LIVE_CAMERA && engineManager.hasLoadedModel()) {
+                val (effLineConfig, effZoneConfig) = effectiveLineZoneConfigs(state)
                 val frameResult = engineManager.runPreparedInference(
                     prepared = pkt.prepared,
                     activeTask = state.activeTaskMode,
                     settings = state.settings,
-                    lineConfig = state.lineConfig,
-                    zoneConfig = state.zoneConfig,
+                    lineConfig = effLineConfig,
+                    zoneConfig = effZoneConfig,
                     enrolledFaces = state.enrolledFaces,
                     isLiveStream = true,
                     pipelineStartNs = pkt.pipelineStartNs,
@@ -292,6 +301,7 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setAnalyticsPreviewEnabled(enabled: Boolean) {
         analyticsPreviewEnabled = enabled
+        rerunStaticInferenceIfNeeded()
     }
 
     fun clearStatusBanner() {
@@ -302,6 +312,11 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { state ->
             state.copy(
                 activeTaskMode = mode,
+                cameraLineZoneOverlayEnabled = if (mode == VisionTaskMode.LINE_CROSSING) {
+                    true
+                } else {
+                    state.cameraLineZoneOverlayEnabled
+                },
                 showFaceGallerySheet = if (mode == VisionTaskMode.FACE_RECOGNITION) {
                     state.showFaceGallerySheet
                 } else {
@@ -315,6 +330,127 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleFaceGallerySheet(visible: Boolean? = null) {
         _uiState.update {
             it.copy(showFaceGallerySheet = visible ?: !it.showFaceGallerySheet)
+        }
+    }
+
+    fun toggleCameraLineZoneOverlay(visible: Boolean? = null) {
+        _uiState.update { state ->
+            val next = visible ?: !state.cameraLineZoneOverlayEnabled
+            state.copy(
+                cameraLineZoneOverlayEnabled = next,
+                showCameraLineZoneSheet = if (!next) false else state.showCameraLineZoneSheet,
+            )
+        }
+        rerunStaticInferenceIfNeeded()
+    }
+
+    fun toggleCameraLineZoneSheet(visible: Boolean? = null) {
+        _uiState.update { state ->
+            val nextOpen = visible ?: !state.showCameraLineZoneSheet
+            val ensureOverlay = if (nextOpen && !state.lineConfig.enabled && !state.zoneConfig.enabled) {
+                true
+            } else {
+                state.cameraLineZoneOverlayEnabled || nextOpen
+            }
+            state.copy(
+                showCameraLineZoneSheet = nextOpen,
+                cameraLineZoneOverlayEnabled = ensureOverlay,
+                showFaceGallerySheet = if (nextOpen) false else state.showFaceGallerySheet,
+            )
+        }
+        rerunStaticInferenceIfNeeded()
+    }
+
+    fun toggleAnalyticsLineZoneSheet(visible: Boolean? = null) {
+        _uiState.update { state ->
+            state.copy(showAnalyticsLineZoneSheet = visible ?: !state.showAnalyticsLineZoneSheet)
+        }
+    }
+
+    fun selectCountingPreset(enableLine: Boolean, enableZone: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                lineConfig = state.lineConfig.copy(enabled = enableLine),
+                zoneConfig = state.zoneConfig.copy(enabled = enableZone),
+                cameraLineZoneOverlayEnabled = enableLine || enableZone,
+            )
+        }
+        rerunStaticInferenceIfNeeded()
+    }
+
+    fun setLineEnabled(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                lineConfig = state.lineConfig.copy(enabled = enabled),
+                cameraLineZoneOverlayEnabled = if (enabled || state.zoneConfig.enabled) {
+                    true
+                } else {
+                    false
+                },
+            )
+        }
+        rerunStaticInferenceIfNeeded()
+    }
+
+    fun setZoneEnabled(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                zoneConfig = state.zoneConfig.copy(enabled = enabled),
+                cameraLineZoneOverlayEnabled = if (enabled || state.lineConfig.enabled) {
+                    true
+                } else {
+                    false
+                },
+            )
+        }
+        rerunStaticInferenceIfNeeded()
+    }
+
+    fun updateLineEndpoint(endpointIndex: Int, point: NormalizedPoint) {
+        val clamped = NormalizedPoint(
+            x = point.x.coerceIn(0.04f, 0.96f),
+            y = point.y.coerceIn(0.12f, 0.88f),
+        )
+        _uiState.update { state ->
+            val updatedLine = when (endpointIndex) {
+                0 -> state.lineConfig.copy(start = clamped)
+                1 -> state.lineConfig.copy(end = clamped)
+                else -> state.lineConfig
+            }
+            state.copy(lineConfig = updatedLine)
+        }
+        scheduleDebouncedStaticRefresh()
+    }
+
+    fun updateLineDirectionMode(mode: LineDirectionMode) {
+        _uiState.update { state ->
+            state.copy(lineConfig = state.lineConfig.copy(directionMode = mode))
+        }
+        rerunStaticInferenceIfNeeded()
+    }
+
+    fun toggleLineFlipDirection() {
+        _uiState.update { state ->
+            state.copy(lineConfig = state.lineConfig.copy(flipDirection = !state.lineConfig.flipDirection))
+        }
+        rerunStaticInferenceIfNeeded()
+    }
+
+    fun updateZoneDirectionMode(mode: ZoneDirectionMode) {
+        _uiState.update { state ->
+            state.copy(zoneConfig = state.zoneConfig.copy(directionMode = mode))
+        }
+        rerunStaticInferenceIfNeeded()
+    }
+
+    private fun effectiveLineZoneConfigs(state: VisionUiState): Pair<LineCrossingConfig, ZonePolygonConfig> {
+        val overlayActive = analyticsPreviewEnabled ||
+            state.activeTaskMode == VisionTaskMode.LINE_CROSSING ||
+            state.cameraLineZoneOverlayEnabled
+        return if (overlayActive) {
+            state.lineConfig to state.zoneConfig
+        } else {
+            state.lineConfig.copy(enabled = false) to state.zoneConfig.copy(enabled = false)
         }
     }
 
@@ -521,6 +657,16 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun scheduleDebouncedStaticRefresh() {
+        val state = _uiState.value
+        if (state.inputSourceMode != InputSourceMode.STATIC_IMAGE || state.staticBitmap == null) return
+        debouncedStaticJob?.cancel()
+        debouncedStaticJob = viewModelScope.launch {
+            delay(120L)
+            rerunStaticInferenceIfNeeded()
+        }
+    }
+
     private fun rerunStaticInferenceIfNeeded() {
         val state = _uiState.value
         val bitmap = state.staticBitmap ?: return
@@ -542,12 +688,13 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
+        val (effLineConfig, effZoneConfig) = effectiveLineZoneConfigs(state)
         val result = engineManager.runInference(
             bitmap = bitmap,
             activeTask = state.activeTaskMode,
             settings = state.settings,
-            lineConfig = state.lineConfig,
-            zoneConfig = state.zoneConfig,
+            lineConfig = effLineConfig,
+            zoneConfig = effZoneConfig,
             enrolledFaces = state.enrolledFaces,
             isLiveStream = false,
         )
@@ -767,6 +914,7 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
             }
             state.copy(zoneConfig = state.zoneConfig.copy(vertices = currentVerts))
         }
+        scheduleDebouncedStaticRefresh()
     }
 
     fun resetAnalyticsAndGeometry() {
@@ -774,14 +922,22 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
         _overlayState.update {
             it.copy(analytics = AnalyticsSnapshot())
         }
-        _uiState.update {
-            it.copy(
-                lineConfig = LineCrossingConfig(),
-                zoneConfig = ZonePolygonConfig(),
+        _uiState.update { state ->
+            state.copy(
+                lineConfig = LineCrossingConfig(
+                    enabled = state.lineConfig.enabled,
+                    directionMode = state.lineConfig.directionMode,
+                    flipDirection = state.lineConfig.flipDirection,
+                ),
+                zoneConfig = ZonePolygonConfig(
+                    enabled = state.zoneConfig.enabled,
+                    directionMode = state.zoneConfig.directionMode,
+                ),
                 analytics = AnalyticsSnapshot(),
-                statusBannerMessage = "Counters and Zone A geometry reset.",
+                statusBannerMessage = "Counters, line endpoints, and zone geometry reset.",
             )
         }
+        rerunStaticInferenceIfNeeded()
     }
 
     override fun onCleared() {

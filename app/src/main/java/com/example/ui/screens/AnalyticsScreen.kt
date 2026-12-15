@@ -50,20 +50,28 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.animation.AnimatedVisibility
 import com.example.camera.CameraPreviewViewport
 import com.example.model.InputSourceMode
+import com.example.model.LineCrossingConfig
+import com.example.model.LineDirectionMode
 import com.example.model.NormalizedPoint
 import com.example.model.VisionOverlayState
 import com.example.model.VisionTaskMode
+import com.example.model.ZoneDirectionMode
+import com.example.model.ZonePolygonConfig
 import com.example.ui.VisionUiState
 import com.example.ui.components.FloatingVisionHeaderCard
 import com.example.ui.components.IosGlassSurface
+import com.example.ui.components.LineZoneControlCard
 import com.example.ui.components.VisionOverlayCanvas
 import com.example.ui.components.VisionScreenBackdrop
 import com.example.ui.theme.MonoBigCounterStyle
+import com.example.ui.theme.VisionAmber
 import com.example.ui.theme.VisionBorderBright
 import com.example.ui.theme.VisionCyan
 import com.example.ui.theme.VisionEmerald
+import com.example.ui.theme.VisionIcons
 import com.example.ui.theme.VisionSkyButton
 import com.example.ui.theme.VisionSurfaceElevated
 import com.example.ui.theme.VisionTextMuted
@@ -78,6 +86,14 @@ fun AnalyticsScreen(
     onCameraImage: (ImageProxy, Boolean) -> Unit,
     onCameraError: (String) -> Unit,
     onDragZoneVertex: (Int, NormalizedPoint) -> Unit,
+    onDragLineEndpoint: (Int, NormalizedPoint) -> Unit,
+    onToggleLineZoneSheet: (Boolean?) -> Unit,
+    onSelectCountingPreset: (Boolean, Boolean) -> Unit,
+    onLineEnabledChange: (Boolean) -> Unit,
+    onZoneEnabledChange: (Boolean) -> Unit,
+    onLineDirectionChange: (LineDirectionMode) -> Unit,
+    onToggleLineFlip: () -> Unit,
+    onZoneDirectionChange: (ZoneDirectionMode) -> Unit,
     onResetAnalytics: () -> Unit,
     onPickStaticImage: (android.net.Uri) -> Unit,
     modifier: Modifier = Modifier,
@@ -191,6 +207,7 @@ fun AnalyticsScreen(
                 lineConfig = state.lineConfig,
                 zoneConfig = state.zoneConfig,
                 onDragZoneVertex = onDragZoneVertex,
+                onDragLineEndpoint = onDragLineEndpoint,
                 modifier = Modifier.fillMaxSize(),
             )
 
@@ -224,50 +241,110 @@ fun AnalyticsScreen(
                         },
                     )
 
-                    IosGlassSurface(
-                        shape = RoundedCornerShape(12.dp),
-                        baseAlpha = 0.56f,
-                        overCamera = true,
-                        elevation = 8.dp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable(onClick = onResetAnalytics)
-                            .testTag("btn_reset_analytics"),
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        IosGlassSurface(
+                            shape = RoundedCornerShape(12.dp),
+                            baseAlpha = if (state.showAnalyticsLineZoneSheet) 0.68f else 0.56f,
+                            tintColor = if (state.showAnalyticsLineZoneSheet) Color(0xFF365370) else null,
+                            accentBorderColor = if (state.showAnalyticsLineZoneSheet) VisionCyan else null,
+                            overCamera = true,
+                            elevation = 8.dp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onToggleLineZoneSheet(null) }
+                                .testTag("btn_analytics_line_zone"),
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "Reset counters",
-                                tint = VisionCyan,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = "Reset",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = VisionTextPrimary,
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = VisionIcons.ShowChart,
+                                    contentDescription = "Configure line and zone",
+                                    tint = VisionCyan,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "Line & Zone",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = VisionTextPrimary,
+                                )
+                            }
+                        }
+
+                        IosGlassSurface(
+                            shape = RoundedCornerShape(12.dp),
+                            baseAlpha = 0.56f,
+                            overCamera = true,
+                            elevation = 8.dp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = onResetAnalytics)
+                                .testTag("btn_reset_analytics"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Reset counters",
+                                    tint = VisionCyan,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "Reset",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = VisionTextPrimary,
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // Bottom 3-column Frosted-Glass Metric Card positioned above floating glass bottom nav bar
-            IosGlassSurface(
+            // Bottom Frosted-Glass Line/Zone Sheet + 3-column Metric Card positioned above floating glass bottom nav bar
+            Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .padding(start = 14.dp, end = 14.dp, bottom = 92.dp),
-                shape = RoundedCornerShape(18.dp),
-                baseAlpha = 0.58f,
-                overCamera = true,
-                elevation = 14.dp,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                LiveAnalyticsBottomCounters(overlayState = overlayState)
+                AnimatedVisibility(visible = state.showAnalyticsLineZoneSheet) {
+                    LineZoneControlCard(
+                        lineConfig = state.lineConfig,
+                        zoneConfig = state.zoneConfig,
+                        onSelectPreset = onSelectCountingPreset,
+                        onLineEnabledChange = onLineEnabledChange,
+                        onZoneEnabledChange = onZoneEnabledChange,
+                        onLineDirectionChange = onLineDirectionChange,
+                        onToggleLineFlip = onToggleLineFlip,
+                        onZoneDirectionChange = onZoneDirectionChange,
+                        onResetGeometry = onResetAnalytics,
+                        onClose = { onToggleLineZoneSheet(false) },
+                    )
+                }
+
+                IosGlassSurface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    baseAlpha = 0.58f,
+                    overCamera = true,
+                    elevation = 14.dp,
+                ) {
+                    LiveAnalyticsBottomCounters(
+                        overlayState = overlayState,
+                        lineConfig = state.lineConfig,
+                        zoneConfig = state.zoneConfig,
+                    )
+                }
             }
         }
     }
@@ -306,8 +383,11 @@ private fun LiveStaticCountInsetCard(
 @Composable
 private fun LiveAnalyticsBottomCounters(
     overlayState: StateFlow<VisionOverlayState>,
+    lineConfig: LineCrossingConfig,
+    zoneConfig: ZonePolygonConfig,
 ) {
     val overlay by overlayState.collectAsStateWithLifecycle()
+    val a = overlay.analytics
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -315,33 +395,69 @@ private fun LiveAnalyticsBottomCounters(
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val lineLabel = when {
+            !lineConfig.enabled -> "Line (Off)"
+            lineConfig.directionMode == LineDirectionMode.IN_ONLY -> "Line IN"
+            lineConfig.directionMode == LineDirectionMode.OUT_ONLY -> "Line OUT"
+            else -> "Line Cross"
+        }
+        val lineValue = if (lineConfig.enabled) a.totalLineCross.toString() else "--"
+        val lineSub = when {
+            !lineConfig.enabled -> "Disabled"
+            lineConfig.directionMode == LineDirectionMode.BIDIRECTIONAL -> "IN ${a.lineCrossIn} • OUT ${a.lineCrossOut}"
+            lineConfig.flipDirection -> "Flipped"
+            else -> lineConfig.directionMode.shortLabel
+        }
         AnalyticsMetricColumn(
-            label = "Line Cross",
-            value = overlay.analytics.totalLineCross.toString(),
-            accent = VisionCyan,
+            label = lineLabel,
+            value = lineValue,
+            sublabel = lineSub,
+            accent = if (lineConfig.enabled) VisionCyan else VisionTextMuted,
             modifier = Modifier.weight(1f),
         )
         Box(
             modifier = Modifier
                 .width(1.dp)
-                .height(38.dp)
+                .height(42.dp)
                 .background(VisionBorderBright),
         )
+        val zoneLabel = if (zoneConfig.enabled) "Zone Inside" else "Zone (Off)"
+        val zoneValue = if (zoneConfig.enabled) a.zoneOccupancy.toString() else "--"
+        val zoneSub = when {
+            !zoneConfig.enabled -> "Disabled"
+            zoneConfig.directionMode == ZoneDirectionMode.ENTER_AND_EXIT -> "+${a.zoneEnterCount} / -${a.zoneExitCount}"
+            zoneConfig.directionMode == ZoneDirectionMode.ENTER_ONLY -> "Enter: ${a.zoneEnterCount}"
+            zoneConfig.directionMode == ZoneDirectionMode.EXIT_ONLY -> "Exit: ${a.zoneExitCount}"
+            else -> "Dwell ${a.zoneDwellAvgSec}s"
+        }
         AnalyticsMetricColumn(
-            label = "Zone Occupancy",
-            value = overlay.analytics.zoneOccupancy.toString(),
-            accent = VisionTextPrimary,
+            label = zoneLabel,
+            value = zoneValue,
+            sublabel = zoneSub,
+            accent = if (zoneConfig.enabled) VisionAmber else VisionTextMuted,
             modifier = Modifier.weight(1f),
         )
         Box(
             modifier = Modifier
                 .width(1.dp)
-                .height(38.dp)
+                .height(42.dp)
                 .background(VisionBorderBright),
         )
+        val thirdLabel = if (zoneConfig.enabled && zoneConfig.directionMode != ZoneDirectionMode.OCCUPANCY_ONLY && !lineConfig.enabled) {
+            "Zone Events"
+        } else {
+            "Total Counted"
+        }
+        val thirdValue = if (zoneConfig.enabled && zoneConfig.directionMode != ZoneDirectionMode.OCCUPANCY_ONLY && !lineConfig.enabled) {
+            a.totalZoneEvents.toString()
+        } else {
+            a.totalCounted.toString()
+        }
+        val thirdSub = "Tracked: ${a.trackedCount}"
         AnalyticsMetricColumn(
-            label = "Total counted",
-            value = overlay.analytics.totalCounted.toString(),
+            label = thirdLabel,
+            value = thirdValue,
+            sublabel = thirdSub,
             accent = VisionEmerald,
             modifier = Modifier.weight(1f),
         )
@@ -408,6 +524,7 @@ private fun StaticCountInsetCard(
 private fun AnalyticsMetricColumn(
     label: String,
     value: String,
+    sublabel: String,
     accent: Color,
     modifier: Modifier = Modifier,
 ) {
@@ -427,6 +544,13 @@ private fun AnalyticsMetricColumn(
             text = value,
             style = MonoBigCounterStyle,
             color = accent,
+        )
+        Text(
+            text = sublabel,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+            color = VisionTextMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

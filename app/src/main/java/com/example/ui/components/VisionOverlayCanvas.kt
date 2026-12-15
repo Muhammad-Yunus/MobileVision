@@ -31,9 +31,11 @@ import com.example.R
 import com.example.model.AnalyticsSnapshot
 import com.example.model.DetectionResult
 import com.example.model.LineCrossingConfig
+import com.example.model.LineDirectionMode
 import com.example.model.NormalizedPoint
 import com.example.model.VisionOverlayState
 import com.example.model.VisionTaskMode
+import com.example.model.ZoneDirectionMode
 import com.example.model.ZonePolygonConfig
 import com.example.ui.theme.VisionAmber
 import com.example.ui.theme.VisionBlue
@@ -166,10 +168,14 @@ private class OverlayNativePaints(
     val pillPadV: Float = dpPx(density, 5f)
     val badgeRadius: Float = dpPx(density, 5f)
     val pillRadius: Float = dpPx(density, 8f)
-    val arrowLen: Float = dpPx(density, 22f)
-    val vertexOuterRadius: Float = dpPx(density, 6f)
-    val vertexInnerRadius: Float = dpPx(density, 4f)
-    val lineDotRadius: Float = dpPx(density, 4.5f)
+    val arrowLen: Float = dpPx(density, 26f)
+    val arrowHeadLen: Float = dpPx(density, 8f)
+    val vertexOuterRadius: Float = dpPx(density, 9f)
+    val vertexInnerRadius: Float = dpPx(density, 5.5f)
+    val lineHandleOuterRadius: Float = dpPx(density, 11f)
+    val lineHandleInnerRadius: Float = dpPx(density, 6f)
+    val dragTouchRadiusPx: Float = dpPx(density, 44f)
+    val lineDotRadius: Float = dpPx(density, 5.5f)
     val trajDotRadius: Float = dpPx(density, 4f)
     val keypointRadius: Float = dpPx(density, 3.5f)
     val enrolledChipPadV: Float = dpPx(density, 2f)
@@ -206,20 +212,25 @@ private class OverlayNativePaints(
         roundCap = true,
     )
     val lineCorePaint: Paint = makeStrokePaint(
-        strokeWidthPx = dpPx(density, 2.6f),
+        strokeWidthPx = dpPx(density, 2.8f),
         colorArgb = VisionCyan.toArgb(),
         roundCap = true,
     )
     val lineArrowPaint: Paint = makeStrokePaint(
-        strokeWidthPx = dpPx(density, 2f),
+        strokeWidthPx = dpPx(density, 2.4f),
         colorArgb = VisionCyan.toArgb(),
         roundCap = true,
     )
+    val handleTagPaint: Paint = makeTextPaint(monoTypeface, spPx(density, 9f), VisionTextPrimary.toArgb(), Paint.Align.CENTER)
     val lineLabelPaint: Paint = makeTextPaint(monoTypeface, spPx(density, 11f), VisionTextPrimary.toArgb())
 
     val reusablePath = Path()
     val reusableRect = RectF()
 }
+
+private const val DRAG_TARGET_NONE = 0
+private const val DRAG_TARGET_ZONE = 1
+private const val DRAG_TARGET_LINE = 2
 
 @Composable
 fun VisionOverlayCanvas(
@@ -233,6 +244,7 @@ fun VisionOverlayCanvas(
     lineConfig: LineCrossingConfig,
     zoneConfig: ZonePolygonConfig,
     onDragZoneVertex: ((Int, NormalizedPoint) -> Unit)? = null,
+    onDragLineEndpoint: ((Int, NormalizedPoint) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     // Kept as a State<VisionOverlayState> object (without `by` delegation) and read ONLY inside
@@ -254,17 +266,29 @@ fun VisionOverlayCanvas(
         )
     }
 
+    val latestLine by rememberUpdatedState(lineConfig)
     val latestZone by rememberUpdatedState(zoneConfig)
-    val latestOnDrag by rememberUpdatedState(onDragZoneVertex)
+    val latestOnDragZone by rememberUpdatedState(onDragZoneVertex)
+    val latestOnDragLine by rememberUpdatedState(onDragLineEndpoint)
     val latestIsFill by rememberUpdatedState(isFillCenter)
     val latestStaticW by rememberUpdatedState(staticSourceWidth)
     val latestStaticH by rememberUpdatedState(staticSourceHeight)
-    var activeVertexIndex by remember { mutableIntStateOf(-1) }
+    val latestShowOverlay by rememberUpdatedState(showZoneAndLine || taskMode == VisionTaskMode.LINE_CROSSING)
+    var activeDragTarget by remember { mutableIntStateOf(DRAG_TARGET_NONE) }
+    var activeDragIndex by remember { mutableIntStateOf(-1) }
 
-    val dragModifier = if (showZoneAndLine && onDragZoneVertex != null) {
+    val hasAnyDragHandler = onDragZoneVertex != null || onDragLineEndpoint != null
+    val dragActive = (showZoneAndLine || taskMode == VisionTaskMode.LINE_CROSSING) && hasAnyDragHandler
+
+    val dragModifier = if (dragActive) {
         Modifier.pointerInput(Unit) {
             detectDragGestures(
                 onDragStart = { startOffset ->
+                    if (!latestShowOverlay) {
+                        activeDragTarget = DRAG_TARGET_NONE
+                        activeDragIndex = -1
+                        return@detectDragGestures
+                    }
                     val live = liveOverlayState.value
                     val srcW = (if (latestIsFill) live.liveFrameWidth else latestStaticW).coerceAtLeast(1)
                     val srcH = (if (latestIsFill) live.liveFrameHeight else latestStaticH).coerceAtLeast(1)
@@ -275,22 +299,52 @@ fun VisionOverlayCanvas(
                         srcH,
                         latestIsFill,
                     )
+                    var bestTarget = DRAG_TARGET_NONE
                     var bestIdx = -1
-                    var bestDist = 72f
-                    latestZone.vertices.forEachIndexed { idx, v ->
-                        val p = tf.toScreen(v.x, v.y)
-                        val d = hypot(p.x - startOffset.x, p.y - startOffset.y)
-                        if (d < bestDist) {
-                            bestDist = d
-                            bestIdx = idx
+                    var bestDist = paints.dragTouchRadiusPx
+
+                    if (latestLine.enabled && latestOnDragLine != null) {
+                        val sPt = tf.toScreen(latestLine.start.x, latestLine.start.y)
+                        val dStart = hypot(sPt.x - startOffset.x, sPt.y - startOffset.y)
+                        if (dStart < bestDist) {
+                            bestDist = dStart
+                            bestTarget = DRAG_TARGET_LINE
+                            bestIdx = 0
+                        }
+                        val ePt = tf.toScreen(latestLine.end.x, latestLine.end.y)
+                        val dEnd = hypot(ePt.x - startOffset.x, ePt.y - startOffset.y)
+                        if (dEnd < bestDist) {
+                            bestDist = dEnd
+                            bestTarget = DRAG_TARGET_LINE
+                            bestIdx = 1
                         }
                     }
-                    activeVertexIndex = bestIdx
+
+                    if (latestZone.enabled && latestOnDragZone != null) {
+                        latestZone.vertices.forEachIndexed { idx, v ->
+                            val p = tf.toScreen(v.x, v.y)
+                            val d = hypot(p.x - startOffset.x, p.y - startOffset.y)
+                            if (d < bestDist) {
+                                bestDist = d
+                                bestTarget = DRAG_TARGET_ZONE
+                                bestIdx = idx
+                            }
+                        }
+                    }
+
+                    activeDragTarget = bestTarget
+                    activeDragIndex = bestIdx
                 },
-                onDragEnd = { activeVertexIndex = -1 },
-                onDragCancel = { activeVertexIndex = -1 },
+                onDragEnd = {
+                    activeDragTarget = DRAG_TARGET_NONE
+                    activeDragIndex = -1
+                },
+                onDragCancel = {
+                    activeDragTarget = DRAG_TARGET_NONE
+                    activeDragIndex = -1
+                },
                 onDrag = { change, _ ->
-                    if (activeVertexIndex >= 0) {
+                    if (activeDragTarget != DRAG_TARGET_NONE && activeDragIndex >= 0) {
                         change.consume()
                         val live = liveOverlayState.value
                         val srcW = (if (latestIsFill) live.liveFrameWidth else latestStaticW).coerceAtLeast(1)
@@ -302,7 +356,11 @@ fun VisionOverlayCanvas(
                             srcH,
                             latestIsFill,
                         )
-                        latestOnDrag?.invoke(activeVertexIndex, tf.toNormalized(change.position.x, change.position.y))
+                        val normalized = tf.toNormalized(change.position.x, change.position.y)
+                        when (activeDragTarget) {
+                            DRAG_TARGET_LINE -> latestOnDragLine?.invoke(activeDragIndex, normalized)
+                            DRAG_TARGET_ZONE -> latestOnDragZone?.invoke(activeDragIndex, normalized)
+                        }
                     }
                 },
             )
@@ -331,8 +389,29 @@ fun VisionOverlayCanvas(
         drawNativeViewfinderReticles(canvas, size.width, size.height, paints)
 
         if (showZoneAndLine || taskMode == VisionTaskMode.LINE_CROSSING) {
-            drawNativePolygonZone(canvas, size.width, size.height, tf, zoneConfig, overlay.analytics, paints)
-            drawNativeCrossingLine(canvas, size.width, tf, lineConfig, overlay.analytics, paints)
+            if (zoneConfig.enabled) {
+                drawNativePolygonZone(
+                    canvas = canvas,
+                    canvasWidth = size.width,
+                    canvasHeight = size.height,
+                    tf = tf,
+                    zoneConfig = zoneConfig,
+                    analytics = overlay.analytics,
+                    activeVertexIdx = if (activeDragTarget == DRAG_TARGET_ZONE) activeDragIndex else -1,
+                    p = paints,
+                )
+            }
+            if (lineConfig.enabled) {
+                drawNativeCrossingLine(
+                    canvas = canvas,
+                    canvasWidth = size.width,
+                    tf = tf,
+                    lineConfig = lineConfig,
+                    analytics = overlay.analytics,
+                    activeEndpointIdx = if (activeDragTarget == DRAG_TARGET_LINE) activeDragIndex else -1,
+                    p = paints,
+                )
+            }
         }
 
         val detections = overlay.detections
@@ -550,12 +629,30 @@ private fun drawNativeDetectionLabelBadge(
     }
 }
 
+private fun drawArrowTip(
+    canvas: android.graphics.Canvas,
+    tipX: Float,
+    tipY: Float,
+    angleRad: Double,
+    headLen: Float,
+    paint: Paint,
+) {
+    val wing = 0.52 // ~30 degrees
+    val ax1 = tipX - (cos(angleRad - wing) * headLen).toFloat()
+    val ay1 = tipY - (sin(angleRad - wing) * headLen).toFloat()
+    val ax2 = tipX - (cos(angleRad + wing) * headLen).toFloat()
+    val ay2 = tipY - (sin(angleRad + wing) * headLen).toFloat()
+    canvas.drawLine(tipX, tipY, ax1, ay1, paint)
+    canvas.drawLine(tipX, tipY, ax2, ay2, paint)
+}
+
 private fun drawNativeCrossingLine(
     canvas: android.graphics.Canvas,
     canvasWidth: Float,
     tf: ViewportTransform,
     lineConfig: LineCrossingConfig,
     analytics: AnalyticsSnapshot,
+    activeEndpointIdx: Int,
     p: OverlayNativePaints,
 ) {
     val x1 = tf.screenX(lineConfig.start.x)
@@ -567,29 +664,80 @@ private fun drawNativeCrossingLine(
 
     canvas.drawLine(x1, y1, x2, y2, p.lineGlowPaint)
     canvas.drawLine(x1, y1, x2, y2, p.lineCorePaint)
-    p.solidFillPaint.color = p.lineCorePaint.color
-    canvas.drawCircle(x1, y1, p.lineDotRadius, p.solidFillPaint)
-    canvas.drawCircle(x2, y2, p.lineDotRadius, p.solidFillPaint)
 
-    val angle = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
-    val perpAngle = angle - Math.PI / 2.0
-    val dx = (cos(perpAngle) * p.arrowLen).toFloat()
-    val dy = (sin(perpAngle) * p.arrowLen).toFloat()
-    canvas.drawLine(midX - dx, midY - dy, midX + dx, midY + dy, p.lineArrowPaint)
+    // Draggable endpoints L1 & L2
+    val endpointCoords = arrayOf(x1 to y1, x2 to y2)
+    val endpointTags = arrayOf("L1", "L2")
+    val hfm = p.handleTagPaint.fontMetrics
+    val tagOffsetY = -(hfm.ascent + hfm.descent) * 0.5f
+    for (idx in endpointCoords.indices) {
+        val (ex, ey) = endpointCoords[idx]
+        val isActive = activeEndpointIdx == idx
+        if (isActive) {
+            p.solidFillPaint.color = withAlpha(VisionCyan.toArgb(), 72)
+            canvas.drawCircle(ex, ey, p.lineHandleOuterRadius * 1.65f, p.solidFillPaint)
+        }
+        p.solidFillPaint.color = 0xFF0F172A.toInt()
+        canvas.drawCircle(ex, ey, p.lineHandleOuterRadius, p.solidFillPaint)
+        p.solidFillPaint.color = if (isActive) VisionEmerald.toArgb() else p.lineCorePaint.color
+        canvas.drawCircle(ex, ey, p.lineHandleOuterRadius - 2.5f * p.px1, p.solidFillPaint)
+        p.handleTagPaint.color = 0xFF061018.toInt()
+        canvas.drawText(endpointTags[idx], ex, ey + tagOffsetY, p.handleTagPaint)
+    }
 
-    val label = "↑ IN: ${analytics.lineCrossIn} | ↓ OUT: ${analytics.lineCrossOut}"
+    // Mathematical IN normal matches detectLineCrossing (+1 when moving toward angle + PI/2 unless flipped)
+    val lineAngle = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
+    val inAngle = if (lineConfig.flipDirection) lineAngle - Math.PI / 2.0 else lineAngle + Math.PI / 2.0
+    val outAngle = inAngle + Math.PI
+
+    val inDx = (cos(inAngle) * p.arrowLen).toFloat()
+    val inDy = (sin(inAngle) * p.arrowLen).toFloat()
+    val outDx = (cos(outAngle) * p.arrowLen).toFloat()
+    val outDy = (sin(outAngle) * p.arrowLen).toFloat()
+
+    when (lineConfig.directionMode) {
+        LineDirectionMode.BIDIRECTIONAL -> {
+            p.lineArrowPaint.color = VisionCyan.toArgb()
+            canvas.drawLine(midX, midY, midX + inDx, midY + inDy, p.lineArrowPaint)
+            drawArrowTip(canvas, midX + inDx, midY + inDy, inAngle, p.arrowHeadLen, p.lineArrowPaint)
+            p.lineArrowPaint.color = VisionAmber.toArgb()
+            canvas.drawLine(midX, midY, midX + outDx, midY + outDy, p.lineArrowPaint)
+            drawArrowTip(canvas, midX + outDx, midY + outDy, outAngle, p.arrowHeadLen, p.lineArrowPaint)
+        }
+        LineDirectionMode.IN_ONLY -> {
+            p.lineArrowPaint.color = VisionEmerald.toArgb()
+            canvas.drawLine(midX - inDx * 0.35f, midY - inDy * 0.35f, midX + inDx, midY + inDy, p.lineArrowPaint)
+            drawArrowTip(canvas, midX + inDx, midY + inDy, inAngle, p.arrowHeadLen, p.lineArrowPaint)
+        }
+        LineDirectionMode.OUT_ONLY -> {
+            p.lineArrowPaint.color = VisionAmber.toArgb()
+            canvas.drawLine(midX - outDx * 0.35f, midY - outDy * 0.35f, midX + outDx, midY + outDy, p.lineArrowPaint)
+            drawArrowTip(canvas, midX + outDx, midY + outDy, outAngle, p.arrowHeadLen, p.lineArrowPaint)
+        }
+    }
+
+    val label = when (lineConfig.directionMode) {
+        LineDirectionMode.BIDIRECTIONAL -> "IN: ${analytics.lineCrossIn} | OUT: ${analytics.lineCrossOut}"
+        LineDirectionMode.IN_ONLY -> "IN Only: ${analytics.lineCrossIn}"
+        LineDirectionMode.OUT_ONLY -> "OUT Only: ${analytics.lineCrossOut}"
+    }
     val lp = p.lineLabelPaint
     val fm = lp.fontMetrics
     val pillW = lp.measureText(label) + p.pillPadH * 2f
     val pillH = (fm.descent - fm.ascent) + p.pillPadV * 2f
+    val topArrowTipY = when (lineConfig.directionMode) {
+        LineDirectionMode.BIDIRECTIONAL -> midY + min(0f, min(inDy, outDy))
+        LineDirectionMode.IN_ONLY -> midY + min(0f, inDy)
+        LineDirectionMode.OUT_ONLY -> midY + min(0f, outDy)
+    }
     val px = (midX - pillW * 0.5f).coerceIn(8f, (canvasWidth - pillW - 8f).coerceAtLeast(8f))
-    val py = (midY - p.arrowLen - pillH - 8f * p.px1).coerceAtLeast(8f)
+    val py = (topArrowTipY - pillH - 8f * p.px1).coerceAtLeast(8f)
 
-    p.solidFillPaint.color = 0xA8475569.toInt()
+    p.solidFillPaint.color = 0xB81E293B.toInt()
     p.reusableRect.set(px, py, px + pillW, py + pillH)
     canvas.drawRoundRect(p.reusableRect, p.pillRadius, p.pillRadius, p.solidFillPaint)
 
-    p.pillStrokePaint.color = withAlpha(p.lineCorePaint.color, 153)
+    p.pillStrokePaint.color = withAlpha(p.lineCorePaint.color, 178)
     canvas.drawRoundRect(p.reusableRect, p.pillRadius, p.pillRadius, p.pillStrokePaint)
     canvas.drawText(label, px + p.pillPadH, py + p.pillPadV - fm.ascent, lp)
 }
@@ -601,6 +749,7 @@ private fun drawNativePolygonZone(
     tf: ViewportTransform,
     zoneConfig: ZonePolygonConfig,
     analytics: AnalyticsSnapshot,
+    activeVertexIdx: Int,
     p: OverlayNativePaints,
 ) {
     val verts = zoneConfig.vertices
@@ -628,9 +777,14 @@ private fun drawNativePolygonZone(
     for (i in verts.indices) {
         val sx = tf.screenX(verts[i].x)
         val sy = tf.screenY(verts[i].y)
-        p.solidFillPaint.color = 0xFF334155.toInt()
+        val isActive = activeVertexIdx == i
+        if (isActive) {
+            p.solidFillPaint.color = withAlpha(VisionAmber.toArgb(), 72)
+            canvas.drawCircle(sx, sy, p.vertexOuterRadius * 1.65f, p.solidFillPaint)
+        }
+        p.solidFillPaint.color = 0xFF1E293B.toInt()
         canvas.drawCircle(sx, sy, p.vertexOuterRadius, p.solidFillPaint)
-        p.solidFillPaint.color = p.zoneDashPaint.color
+        p.solidFillPaint.color = if (isActive) VisionCyan.toArgb() else p.zoneDashPaint.color
         canvas.drawCircle(sx, sy, p.vertexInnerRadius, p.solidFillPaint)
     }
 
@@ -640,9 +794,18 @@ private fun drawNativePolygonZone(
     val zfm = ztp.fontMetrics
     val lineH = zfm.descent - zfm.ascent
     canvas.drawText(zoneConfig.name, cx, cy - lineH * 0.25f, ztp)
-    canvas.drawText("(${zoneConfig.subtitle})", cx, cy + lineH * 0.85f, ztp)
+    canvas.drawText("(${zoneConfig.directionMode.label})", cx, cy + lineH * 0.85f, ztp)
 
-    val statusText = "Zone A: ${analytics.zoneOccupancy} inside • Dwell Avg: ${analytics.zoneDwellAvgSec}s"
+    val statusText = when (zoneConfig.directionMode) {
+        ZoneDirectionMode.ENTER_AND_EXIT ->
+            "Zone: ${analytics.zoneOccupancy} in • +${analytics.zoneEnterCount} / -${analytics.zoneExitCount} • ${analytics.zoneDwellAvgSec}s"
+        ZoneDirectionMode.ENTER_ONLY ->
+            "Zone: ${analytics.zoneOccupancy} in • Enter: ${analytics.zoneEnterCount} • ${analytics.zoneDwellAvgSec}s"
+        ZoneDirectionMode.EXIT_ONLY ->
+            "Zone: ${analytics.zoneOccupancy} in • Exit: ${analytics.zoneExitCount} • ${analytics.zoneDwellAvgSec}s"
+        ZoneDirectionMode.OCCUPANCY_ONLY ->
+            "Zone: ${analytics.zoneOccupancy} inside • Dwell: ${analytics.zoneDwellAvgSec}s"
+    }
     val zsp = p.zoneStatusPaint
     val sfm = zsp.fontMetrics
     val pillW = zsp.measureText(statusText) + p.pillPadH * 2f
@@ -650,11 +813,11 @@ private fun drawNativePolygonZone(
     val px = (cx - pillW * 0.5f).coerceIn(8f, (canvasWidth - pillW - 8f).coerceAtLeast(8f))
     val py = (maxY + 8f * p.px1).coerceAtMost(canvasHeight - pillH - 8f * p.px1)
 
-    p.solidFillPaint.color = 0xA8475569.toInt()
+    p.solidFillPaint.color = 0xB81E293B.toInt()
     p.reusableRect.set(px, py, px + pillW, py + pillH)
     canvas.drawRoundRect(p.reusableRect, p.pillRadius, p.pillRadius, p.solidFillPaint)
 
-    p.pillStrokePaint.color = withAlpha(p.zoneDashPaint.color, 166)
+    p.pillStrokePaint.color = withAlpha(p.zoneDashPaint.color, 178)
     canvas.drawRoundRect(p.reusableRect, p.pillRadius, p.pillRadius, p.pillStrokePaint)
     canvas.drawText(statusText, px + p.pillPadH, py + p.pillPadV - sfm.ascent, zsp)
 }

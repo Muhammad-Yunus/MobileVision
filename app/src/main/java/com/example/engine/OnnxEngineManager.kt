@@ -502,7 +502,9 @@ class OnnxEngineManager(
                 val useTracking = isLiveStream && (
                     activeTask == VisionTaskMode.TRACKING ||
                         activeTask == VisionTaskMode.LINE_CROSSING ||
-                        activeTask == VisionTaskMode.FACE_RECOGNITION
+                        activeTask == VisionTaskMode.FACE_RECOGNITION ||
+                        lineConfig.enabled ||
+                        zoneConfig.enabled
                     )
                 val nowMs = System.currentTimeMillis()
                 val (trackedDetections, analytics) = tracker.processFrame(
