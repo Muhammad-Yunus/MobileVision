@@ -103,19 +103,17 @@ class OnnxEngineManager(
                 }
 
                 val shape = primaryInput.shape
-                val isNchw = when {
-                    manifest?.layout?.equals("NHWC", ignoreCase = true) == true -> false
-                    manifest?.layout?.equals("NCHW", ignoreCase = true) == true -> true
-                    shape.size == 4 && (shape[1] == 3L || shape[1] == 1L) -> true
-                    shape.size == 4 && (shape[3] == 3L || shape[3] == 1L) -> false
-                    else -> true
-                }
+                val isNchw = LiteRtEngineManager.resolveIsNchwLayout(
+                    shape = shape,
+                    manifestLayout = manifest?.layout,
+                    defaultNchw = true,
+                )
 
                 val rawH = if (shape.size == 4) (if (isNchw) shape[2] else shape[1]) else 640L
                 val rawW = if (shape.size == 4) (if (isNchw) shape[3] else shape[2]) else 640L
 
-                val inputWidth = (manifest?.inputWidth ?: rawW.toInt().takeIf { it in 32..2048 } ?: 640)
-                val inputHeight = (manifest?.inputHeight ?: rawH.toInt().takeIf { it in 32..2048 } ?: 640)
+                val inputWidth = rawW.toInt().takeIf { it in 32..2048 } ?: manifest?.inputWidth ?: 640
+                val inputHeight = rawH.toInt().takeIf { it in 32..2048 } ?: manifest?.inputHeight ?: 640
 
                 val customMeta = runCatching { newSession.metadata?.customMetadata }.getOrNull().orEmpty()
                 val embeddedLabels = parseEmbeddedNames(customMeta["names"])
@@ -513,6 +511,8 @@ class OnnxEngineManager(
                     zoneConfig = zoneConfig,
                     nowMs = nowMs,
                     enableTracking = useTracking,
+                    includeTrajectories = settings.showTrajectories,
+                    computeStaticSummary = !isLiveStream,
                 )
                 val decodeMs = (System.nanoTime() - decodeStartNs) / 1_000_000f
 

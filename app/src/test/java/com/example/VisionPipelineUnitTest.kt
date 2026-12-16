@@ -641,7 +641,7 @@ class VisionPipelineUnitTest {
                 manifestLayout = "NCHW",
             )
         )
-        // Ambiguous / non-4D shapes still honor manifest hint
+        // Ambiguous / non-4D shapes still honor manifest hint, falling back to defaultNchw
         assertTrue(
             LiteRtEngineManager.resolveIsNchwLayout(
                 longArrayOf(1L, 3L, 3L, 3L),
@@ -654,6 +654,50 @@ class VisionPipelineUnitTest {
                 manifestLayout = "NHWC",
             )
         )
+        assertTrue(
+            LiteRtEngineManager.resolveIsNchwLayout(
+                longArrayOf(1L, 3L, 3L, 3L),
+                manifestLayout = null,
+                defaultNchw = true,
+            )
+        )
+    }
+
+    @Test
+    fun tracker_skipsTrajectoryAndSummaryAllocationsWhenDisabled() {
+        val tracker = VisionTrackerAndAnalytics()
+        val line = LineCrossingConfig(
+            enabled = true,
+            start = NormalizedPoint(0.1f, 0.5f),
+            end = NormalizedPoint(0.9f, 0.5f),
+        )
+        val zone = ZonePolygonConfig(enabled = false)
+
+        val above = listOf(DetectionResult(NormalizedBox(0.4f, 0.35f, 0.6f, 0.45f), "person", 0, 0.9f))
+        val below = listOf(DetectionResult(NormalizedBox(0.4f, 0.62f, 0.6f, 0.78f), "person", 0, 0.9f))
+
+        val (d1, _) = tracker.processFrame(
+            rawDetections = above,
+            lineConfig = line,
+            zoneConfig = zone,
+            nowMs = 1000L,
+            enableTracking = true,
+            includeTrajectories = false,
+            computeStaticSummary = false,
+        )
+        val (d2, a2) = tracker.processFrame(
+            rawDetections = below,
+            lineConfig = line,
+            zoneConfig = zone,
+            nowMs = 2000L,
+            enableTracking = true,
+            includeTrajectories = false,
+            computeStaticSummary = false,
+        )
+        assertEquals(d1.first().trackId, d2.first().trackId)
+        assertTrue("Trajectories should stay empty when includeTrajectories=false", d2.first().trajectory.isEmpty())
+        assertEquals("Objects", a2.staticCountLabel)
+        assertEquals("Line crossing count must still increment", 1, a2.totalLineCross)
     }
 
     /**

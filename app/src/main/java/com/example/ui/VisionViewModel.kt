@@ -34,6 +34,7 @@ import com.example.model.ZonePolygonConfig
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
@@ -120,6 +121,8 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
     private var analyticsPreviewEnabled: Boolean = false
     private var lastThumbnailUpdateMs: Long = 0L
     private var debouncedStaticJob: Job? = null
+    private var settingsPersistJob: Job? = null
+    private var threadReloadJob: Job? = null
 
     val modelsDirectoryPath: String
         get() = modelRepository.modelsDir.absolutePath
@@ -257,8 +260,16 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
 
             synchronized(pipelineLock) {
                 slotInUseByInference = -1
-                latestRawForFace?.let { freeRawFrames.addLast(it) }
-                latestRawForFace = pkt.raw
+                if (state.activeTaskMode == VisionTaskMode.FACE_RECOGNITION) {
+                    latestRawForFace?.let { freeRawFrames.addLast(it) }
+                    latestRawForFace = pkt.raw
+                } else {
+                    latestRawForFace?.let {
+                        freeRawFrames.addLast(it)
+                        latestRawForFace = null
+                    }
+                    freeRawFrames.addLast(pkt.raw)
+                }
             }
         }
     }
@@ -294,7 +305,26 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
 
         viewModelScope.launch {
             settingsRepository.settingsFlow.collect { latestSettings ->
-                _uiState.update { it.copy(settings = latestSettings) }
+                _uiState.update { current ->
+                    val merged = latestSettings.copy(
+                        confidenceThreshold = if (settingsPersistJob?.isActive == true) {
+                            current.settings.confidenceThreshold
+                        } else {
+                            latestSettings.confidenceThreshold
+                        },
+                        iouThreshold = if (settingsPersistJob?.isActive == true) {
+                            current.settings.iouThreshold
+                        } else {
+                            latestSettings.iouThreshold
+                        },
+                        numThreads = if (threadReloadJob?.isActive == true) {
+                            current.settings.numThreads
+                        } else {
+                            latestSettings.numThreads
+                        },
+                    )
+                    current.copy(settings = merged)
+                }
             }
         }
     }
@@ -309,6 +339,14 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setTaskMode(mode: VisionTaskMode) {
+        if (mode != VisionTaskMode.FACE_RECOGNITION) {
+            synchronized(pipelineLock) {
+                latestRawForFace?.let {
+                    freeRawFrames.addLast(it)
+                    latestRawForFace = null
+                }
+            }
+        }
         _uiState.update { state ->
             state.copy(
                 activeTaskMode = mode,
@@ -634,8 +672,16 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
             val uw = targetFrame.uprightWidth.coerceAtLeast(1)
             val uh = targetFrame.uprightHeight.coerceAtLeast(1)
             synchronized(pipelineLock) {
-                latestRawForFace?.let { freeRawFrames.addLast(it) }
-                latestRawForFace = targetFrame
+                if (_uiState.value.activeTaskMode == VisionTaskMode.FACE_RECOGNITION) {
+                    latestRawForFace?.let { freeRawFrames.addLast(it) }
+                    latestRawForFace = targetFrame
+                } else {
+                    latestRawForFace?.let {
+                        freeRawFrames.addLast(it)
+                        latestRawForFace = null
+                    }
+                    freeRawFrames.addLast(targetFrame)
+                }
             }
             val cur = _overlayState.value
             if (cur.liveFrameWidth != uw || cur.liveFrameHeight != uh) {
@@ -682,7 +728,7 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
         if (!engineManager.hasLoadedModel()) {
             _uiState.update {
                 it.copy(
-                    statusBannerMessage = "Static image loaded. Load an .onnx model in Models tab to run inference.",
+                    statusBannerMessage = "Static image loaded. Load a .tflite or .onnx model in Models tab to run inference.",
                 )
             }
             return
@@ -735,27 +781,45 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateConfidenceThreshold(value: Float) {
         val clamped = value.coerceIn(0.10f, 0.95f)
-        viewModelScope.launch {
-            settingsRepository.updateSettings { it.copy(confidenceThreshold = clamped) }
-        }
+        if (abs(clamped - _uiState.value.settings.confidenceThreshold) < 1e-4f) return
         _uiState.update { it.copy(settings = it.settings.copy(confidenceThreshold = clamped)) }
-        rerunStaticInferenceIfNeeded()
+        scheduleThresholdPersistAndStaticRefresh()
     }
 
     fun updateIouThreshold(value: Float) {
         val clamped = value.coerceIn(0.15f, 0.85f)
-        viewModelScope.launch {
-            settingsRepository.updateSettings { it.copy(iouThreshold = clamped) }
-        }
+        if (abs(clamped - _uiState.value.settings.iouThreshold) < 1e-4f) return
         _uiState.update { it.copy(settings = it.settings.copy(iouThreshold = clamped)) }
-        rerunStaticInferenceIfNeeded()
+        scheduleThresholdPersistAndStaticRefresh()
+    }
+
+    private fun scheduleThresholdPersistAndStaticRefresh() {
+        settingsPersistJob?.cancel()
+        settingsPersistJob = viewModelScope.launch {
+            delay(180L)
+            val latest = _uiState.value.settings
+            settingsRepository.updateSettings {
+                it.copy(
+                    confidenceThreshold = latest.confidenceThreshold,
+                    iouThreshold = latest.iouThreshold,
+                )
+            }
+            rerunStaticInferenceIfNeeded()
+        }
     }
 
     fun updateExecutionProvider(provider: ExecutionProviderOption) {
+        if (_uiState.value.settings.executionProvider == provider) return
+        threadReloadJob?.cancel()
         viewModelScope.launch(inferenceDispatcher) {
-            settingsRepository.updateSettings { it.copy(executionProvider = provider) }
             val updatedSettings = _uiState.value.settings.copy(executionProvider = provider)
             _uiState.update { it.copy(settings = updatedSettings) }
+            settingsRepository.updateSettings {
+                it.copy(
+                    executionProvider = provider,
+                    numThreads = updatedSettings.numThreads,
+                )
+            }
             val activePath = _uiState.value.activeModel?.filePath
             val activeEntry = _uiState.value.recentModels.firstOrNull { it.filePath == activePath }
             if (activeEntry != null) {
@@ -766,10 +830,13 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateNumThreads(threads: Int) {
         val clamped = threads.coerceIn(1, 8)
-        viewModelScope.launch(inferenceDispatcher) {
-            settingsRepository.updateSettings { it.copy(numThreads = clamped) }
+        if (clamped == _uiState.value.settings.numThreads) return
+        _uiState.update { it.copy(settings = it.settings.copy(numThreads = clamped)) }
+        threadReloadJob?.cancel()
+        threadReloadJob = viewModelScope.launch(inferenceDispatcher) {
+            delay(250L)
             val updatedSettings = _uiState.value.settings.copy(numThreads = clamped)
-            _uiState.update { it.copy(settings = updatedSettings) }
+            settingsRepository.updateSettings { it.copy(numThreads = clamped) }
             val activePath = _uiState.value.activeModel?.filePath
             val activeEntry = _uiState.value.recentModels.firstOrNull { it.filePath == activePath }
             if (activeEntry != null) {
@@ -942,6 +1009,9 @@ class VisionViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        debouncedStaticJob?.cancel()
+        settingsPersistJob?.cancel()
+        threadReloadJob?.cancel()
         preprocessExecutor.shutdownNow()
         inferenceExecutor.execute {
             engineManager.release()

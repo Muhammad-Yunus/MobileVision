@@ -137,7 +137,7 @@ class LiteRtEngineManager(
             val compiled = createAcceleratedModel(
                 modelFile = modelFile,
                 settings = settings,
-                isQuantized = !isFloatInput || precisionLabel == "INT8",
+                isQuantized = !isFloatInput || precisionLabel.equals("INT8", ignoreCase = true),
             )
 
             val metadata = OnnxModelMetadata(
@@ -216,18 +216,23 @@ class LiteRtEngineManager(
         val plans = ArrayList<LiteRtPlan>(6)
         when (settings.executionProvider) {
             ExecutionProviderOption.AUTO -> {
-                if (hasNpu && isQuantized) {
-                    plans.add(LiteRtPlan(LiteRtPlanType.NPU_HYBRID, "LiteRT NPU + CPU"))
+                if (isQuantized) {
+                    // Quantized INT8 graphs run fastest on NPU or XNNPACK sdot; avoid GPU FP16 dequant overhead in AUTO.
+                    if (hasNpu) {
+                        plans.add(LiteRtPlan(LiteRtPlanType.NPU_HYBRID, "LiteRT NPU + CPU"))
+                    }
+                    plans.add(LiteRtPlan(LiteRtPlanType.CPU_XNNPACK, "LiteRT XNNPACK (${threads}T)"))
+                } else {
+                    if (hasGpu) {
+                        plans.add(LiteRtPlan(LiteRtPlanType.GPU_PURE, "LiteRT GPU FP16"))
+                        plans.add(LiteRtPlan(LiteRtPlanType.GPU_HYBRID, "LiteRT GPU+CPU FP16"))
+                        plans.add(LiteRtPlan(LiteRtPlanType.GPU_HYBRID_SAFE, "LiteRT GPU+CPU"))
+                    }
+                    if (hasNpu) {
+                        plans.add(LiteRtPlan(LiteRtPlanType.NPU_HYBRID, "LiteRT NPU + CPU"))
+                    }
+                    plans.add(LiteRtPlan(LiteRtPlanType.CPU_XNNPACK, "LiteRT XNNPACK (${threads}T)"))
                 }
-                if (hasGpu) {
-                    plans.add(LiteRtPlan(LiteRtPlanType.GPU_PURE, "LiteRT GPU FP16"))
-                    plans.add(LiteRtPlan(LiteRtPlanType.GPU_HYBRID, "LiteRT GPU+CPU FP16"))
-                    plans.add(LiteRtPlan(LiteRtPlanType.GPU_HYBRID_SAFE, "LiteRT GPU+CPU"))
-                }
-                if (hasNpu && !isQuantized) {
-                    plans.add(LiteRtPlan(LiteRtPlanType.NPU_HYBRID, "LiteRT NPU + CPU"))
-                }
-                plans.add(LiteRtPlan(LiteRtPlanType.CPU_XNNPACK, "LiteRT XNNPACK (${threads}T)"))
             }
 
             ExecutionProviderOption.GPU -> {
@@ -244,7 +249,7 @@ class LiteRtEngineManager(
                     plans.add(LiteRtPlan(LiteRtPlanType.NPU_PURE, "LiteRT NPU Delegate"))
                     plans.add(LiteRtPlan(LiteRtPlanType.NPU_HYBRID, "LiteRT NPU + CPU"))
                 }
-                if (hasGpu) {
+                if (hasGpu && !isQuantized) {
                     plans.add(LiteRtPlan(LiteRtPlanType.GPU_HYBRID, "LiteRT GPU FP16 (NPU Fallback)"))
                 }
                 plans.add(LiteRtPlan(LiteRtPlanType.CPU_XNNPACK, "LiteRT XNNPACK (NPU Fallback)"))
@@ -478,6 +483,8 @@ class LiteRtEngineManager(
                 zoneConfig = zoneConfig,
                 nowMs = nowMs,
                 enableTracking = useTracking,
+                includeTrajectories = settings.showTrajectories,
+                computeStaticSummary = !isLiveStream,
             )
             val decodeMs = (System.nanoTime() - decodeStartNs) / 1_000_000f
             val totalMs = (System.nanoTime() - pipelineStartNs) / 1_000_000f
@@ -568,7 +575,11 @@ class LiteRtEngineManager(
          * (e.g. `[1, 3, 416, 416]` from `litert-torch` vs `[1, 416, 416, 3]` from `onnx2tf`),
          * so stale or mismatched `.json` manifests cannot corrupt tensor preprocessing.
          */
-        internal fun resolveIsNchwLayout(shape: LongArray, manifestLayout: String?): Boolean {
+        internal fun resolveIsNchwLayout(
+            shape: LongArray,
+            manifestLayout: String?,
+            defaultNchw: Boolean = false,
+        ): Boolean {
             if (shape.size == 4) {
                 val dim1IsChannels = shape[1] == 3L || shape[1] == 1L
                 val dim3IsChannels = shape[3] == 3L || shape[3] == 1L
@@ -579,7 +590,7 @@ class LiteRtEngineManager(
                 manifestLayout?.equals("NCHW", ignoreCase = true) == true -> true
                 manifestLayout?.equals("NHWC", ignoreCase = true) == true -> false
                 shape.size == 4 && (shape[1] == 3L || shape[1] == 1L) -> true
-                else -> false
+                else -> defaultNchw
             }
         }
     }

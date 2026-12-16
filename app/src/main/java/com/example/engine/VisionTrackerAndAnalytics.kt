@@ -63,14 +63,24 @@ class VisionTrackerAndAnalytics {
         zoneConfig: ZonePolygonConfig,
         nowMs: Long = System.currentTimeMillis(),
         enableTracking: Boolean = true,
+        includeTrajectories: Boolean = true,
+        computeStaticSummary: Boolean = true,
     ): Pair<List<DetectionResult>, AnalyticsSnapshot> {
         if (!enableTracking) {
-            val withZone = rawDetections.map { det ->
-                val center = NormalizedPoint(det.box.centerX, det.box.centerY)
-                det.copy(inZone = zoneConfig.enabled && isPointInPolygon(center, zoneConfig.vertices))
+            val withZone = if (!zoneConfig.enabled && rawDetections.all { !it.inZone }) {
+                rawDetections
+            } else {
+                rawDetections.map { det ->
+                    val center = NormalizedPoint(det.box.centerX, det.box.centerY)
+                    det.copy(inZone = zoneConfig.enabled && isPointInPolygon(center, zoneConfig.vertices))
+                }
             }
             val zoneOcc = if (zoneConfig.enabled) withZone.count { it.inZone } else 0
-            val primaryLabel = withZone.groupBy { it.label }.maxByOrNull { it.value.size }?.key ?: "Objects"
+            val primaryLabel = if (computeStaticSummary && withZone.isNotEmpty()) {
+                withZone.groupBy { it.label }.maxByOrNull { it.value.size }?.key ?: "Objects"
+            } else {
+                "Objects"
+            }
             val snapshot = buildSnapshot(
                 trackedCount = withZone.size,
                 zoneOcc = zoneOcc,
@@ -292,16 +302,27 @@ class VisionTrackerAndAnalytics {
 
         val enriched = rawDetections.mapIndexed { idx, det ->
             val track = trackAssignments[idx]
-            val center = NormalizedPoint(det.box.centerX, det.box.centerY)
+            val inZone = if (zoneConfig.enabled) {
+                track?.wasInsideZone ?: isPointInPolygon(
+                    NormalizedPoint(det.box.centerX, det.box.centerY),
+                    zoneConfig.vertices,
+                )
+            } else {
+                false
+            }
             det.copy(
                 trackId = track?.id,
-                trajectory = track?.trajectory?.toList() ?: emptyList(),
-                inZone = zoneConfig.enabled && (track?.wasInsideZone ?: isPointInPolygon(center, zoneConfig.vertices)),
+                trajectory = if (includeTrajectories) track?.trajectory?.toList() ?: emptyList() else emptyList(),
+                inZone = inZone,
             )
         }
 
         val zoneOcc = if (zoneConfig.enabled) enriched.count { it.inZone } else 0
-        val primaryLabel = enriched.groupBy { it.label }.maxByOrNull { it.value.size }?.key ?: "Objects"
+        val primaryLabel = if (computeStaticSummary && enriched.isNotEmpty()) {
+            enriched.groupBy { it.label }.maxByOrNull { it.value.size }?.key ?: "Objects"
+        } else {
+            "Objects"
+        }
         val snapshot = buildSnapshot(
             trackedCount = enriched.size,
             zoneOcc = zoneOcc,
