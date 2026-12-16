@@ -43,33 +43,31 @@
 
 ## Screenshots
 
-<table>
+<table align="center">
   <tr>
-    <td align="center" width="33.3%">
-      <img src="docs/screen_home.jpg" alt="Home Workspace with Mascot and Quick Menu Cards" /><br />
+    <td align="center">
+      <img src="docs/screen_home.jpg" alt="Home Workspace with Mascot and Quick Menu Cards" width="250" /><br />
       <sub><b>01 | Home Workspace</b></sub>
     </td>
-    <td align="center" width="33.3%">
-      <img src="docs/screen_models.jpg" alt="Load Model and Input Source" /><br />
+    <td align="center">
+      <img src="docs/screen_models.jpg" alt="Load Model and Input Source" width="250" /><br />
       <sub><b>02 | Load Model &amp; Input</b></sub>
     </td>
-    <td align="center" width="33.3%">
-      <img src="docs/screen_detection.jpg" alt="Real-time Object Detection" /><br />
+    <td align="center">
+      <img src="docs/screen_detection.jpg" alt="Real-time Object Detection" width="250" /><br />
       <sub><b>03 | Object Detection</b></sub>
     </td>
   </tr>
+</table>
+<table align="center">
   <tr>
-    <td align="center" width="33.3%">
-      <img src="docs/screen_face_tracking.jpg" alt="Face Recognition and Object Tracking" /><br />
+    <td align="center">
+      <img src="docs/screen_face_tracking.jpg" alt="Face Recognition and Object Tracking" width="250" /><br />
       <sub><b>04 | Face &amp; Tracking</b></sub>
     </td>
-    <td align="center" width="33.3%">
-      <img src="docs/screen_analytics.jpg" alt="Line Crossing and Zone Analytics" /><br />
-      <sub><b>05 | Counting &amp; Zones</b></sub>
-    </td>
-    <td align="center" width="33.3%">
-      <img src="docs/screen_settings.jpg" alt="Runtime and Engine Settings" /><br />
-      <sub><b>06 | Engine Settings</b></sub>
+    <td align="center">
+      <img src="docs/screen_settings.jpg" alt="Runtime and Engine Settings" width="250" /><br />
+      <sub><b>05 | Engine Settings</b></sub>
     </td>
   </tr>
 </table>
